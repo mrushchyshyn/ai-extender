@@ -1,0 +1,53 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, name: Windows }
+          - { os: macos-latest, name: macOS }
+          - { os: ubuntu-22.04, name: Linux }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: test "v$(python ai_extender.py --version)" = "$GITHUB_REF_NAME"
+      - run: python -m unittest discover tests
+      - run: pip install pyinstaller pillow
+      - name: Build
+        run: >
+          pyinstaller --onefile ${{ runner.os == 'Windows' && '--windowed' || '' }} --name AI-Extender-${{ matrix.name }}
+          --icon docs/icon.ico --add-data "index.html:." ai_extender.py
+      - name: Check that it starts
+        run: python tests/smoke.py dist/AI-Extender-${{ matrix.name }}${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Pack
+        if: runner.os != 'Windows'
+        run: cd dist && zip AI-Extender-${{ matrix.name }}.zip AI-Extender-${{ matrix.name }} && rm AI-Extender-${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/AI-Extender-*
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - run: zip files/AI-Extender-Python.zip ai_extender.py index.html ai-extender-cli.py LICENSE README.md
+      - run: cd files && sha256sum * > SHA256SUMS.txt
+      - run: gh release create "$GITHUB_REF_NAME" files/* --draft --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

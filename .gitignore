@@ -1,0 +1,9 @@
+# Created by the program: your key, chats and usage. Never commit these
+ai_extender_*.json
+ai_extender_*.json.tmp
+
+__pycache__/
+/build/
+/dist/
+*.spec
+.venv/
