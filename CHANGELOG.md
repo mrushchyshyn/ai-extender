@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0
+
+- The chat draws LaTeX formulas, ~~struck-out text~~ and checkboxes, and follows column alignment in tables.
+
 ## 1.0.0
 
 First public release.

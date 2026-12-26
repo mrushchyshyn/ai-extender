@@ -242,6 +242,13 @@ body.chatting > :not(#chat, dialog, script) { display: none; }
 .md .scroll { overflow-x: auto; margin-bottom: 12px; } .md table { border-collapse: collapse; }
 .md th, .md td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--line); }
 code, pre { font-family: Consolas, ui-monospace, monospace; }
+.md li.task { position: relative; list-style: none; } .md li.task > input { position: absolute; left: -22px; top: .3em; margin: 0; width: 15px; height: 15px; opacity: 1; accent-color: var(--link); }
+.md math { font-size: 1.12em; } .formula { display: block; overflow: auto hidden; margin: 0 0 12px; padding: 3px 0; white-space: normal; } .formula math { width: max-content; min-width: 100%; }
+.md mtd.left { text-align: left; } .md mtd.right { text-align: right; } .md mtd.line { padding-inline: 0; } .md mtd.gap { padding-left: 2em; } .tight mtd { padding: 0; }
+.md mtd.bar { border-left: 1px solid; } .md mtd.bar-after { border-right: 1px solid; } .over > mtd { border-top: 1px solid; } .under > mtd { border-bottom: 1px solid; }
+.overline { border-top: 1px solid; padding-top: .12em; } .underline { border-bottom: 1px solid; padding-bottom: .12em; } .boxed { border: 1px solid; padding: .3em .45em; } mtext.bold { font-weight: 700; } mtext.italic { font-style: italic; } mtext.mono { font-family: ui-monospace, Consolas, monospace; }
+.cancel { background: linear-gradient(to top left, transparent calc(50% - .6px), currentColor calc(50% - .6px) calc(50% + .6px), transparent calc(50% + .6px)); }
+.bcancel { background: linear-gradient(to top right, transparent calc(50% - .6px), currentColor calc(50% - .6px) calc(50% + .6px), transparent calc(50% + .6px)); }
 .md code { font-size: .92em; background: var(--soft); border-radius: 5px; padding: 1px 5px; }
 .code { border: 1px solid var(--line); border-radius: 12px; margin: 0 0 14px; overflow: hidden; }
 .code > div { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 8px 6px 14px; background: var(--soft); font-size: 14px; color: var(--muted); }
@@ -1021,26 +1028,344 @@ $("gear").onclick = () => {
   $("prefs").showModal();
 };
 
+/* ── Formulas: LaTeX to MathML, which the browser draws itself. Anything unknown stays as it was written ── */
+const words = s => s.trim().split(/\s+/), plain = o => Object.assign(Object.create(null), o), pairs = s => plain(Object.fromEntries(words(s).map(x => x.split(":"))));
+const TEX_ID = pairs(`alpha:α beta:β gamma:γ delta:δ epsilon:ϵ varepsilon:ε zeta:ζ eta:η theta:θ vartheta:ϑ iota:ι kappa:κ lambda:λ mu:μ nu:ν xi:ξ omicron:ο pi:π varpi:ϖ rho:ρ varrho:ϱ
+  sigma:σ varsigma:ς tau:τ upsilon:υ phi:ϕ varphi:φ chi:χ psi:ψ omega:ω Gamma:Γ Delta:Δ Theta:Θ Lambda:Λ Xi:Ξ Pi:Π Sigma:Σ Upsilon:Υ Phi:Φ Psi:Ψ Omega:Ω infty:∞ partial:∂ nabla:∇ hbar:ℏ ell:ℓ
+  Re:ℜ Im:ℑ wp:℘ aleph:ℵ beth:ℶ emptyset:∅ varnothing:∅ angle:∠ measuredangle:∡ triangle:△ square:□ Box:□ blacksquare:■ qed:∎ degree:° top:⊤ bot:⊥ imath:ı jmath:ȷ prime:′ checkmark:✓ dagger:† ddagger:‡
+  dots:… ldots:… dotsc:… cdots:⋯ dotsb:⋯ vdots:⋮ ddots:⋱ star:⋆ bigstar:★ diamond:⋄ clubsuit:♣ diamondsuit:♢ heartsuit:♡ spadesuit:♠ pounds:£ euro:€ S:§ P:¶ R:ℝ N:ℕ Z:ℤ`);
+const TEX_OP = pairs(`times:× div:÷ cdot:⋅ pm:± mp:∓ ast:∗ circ:∘ bullet:∙ oplus:⊕ ominus:⊖ otimes:⊗ oslash:⊘ odot:⊙ wedge:∧ land:∧ vee:∨ lor:∨ cap:∩ cup:∪ sqcap:⊓ sqcup:⊔ uplus:⊎ setminus:∖ smallsetminus:∖
+  leq:≤ le:≤ leqslant:⩽ geq:≥ ge:≥ geqslant:⩾ neq:≠ ne:≠ ll:≪ gg:≫ approx:≈ approxeq:≊ equiv:≡ cong:≅ sim:∼ simeq:≃ propto:∝ doteq:≐ asymp:≍ coloneqq:≔ triangleq:≜ prec:≺ succ:≻ preceq:⪯ succeq:⪰ lesssim:≲ gtrsim:≳
+  in:∈ notin:∉ ni:∋ subset:⊂ supset:⊃ subseteq:⊆ supseteq:⊇ subsetneq:⊊ supsetneq:⊋ nsubseteq:⊈ sqsubseteq:⊑ sqsupseteq:⊒ parallel:∥ nparallel:∦ perp:⟂ nmid:∤ vdash:⊢ dashv:⊣ models:⊨ vDash:⊨ bowtie:⋈
+  to:→ rightarrow:→ leftarrow:← gets:← leftrightarrow:↔ Rightarrow:⇒ Leftarrow:⇐ Leftrightarrow:⇔ implies:⟹ impliedby:⟸ iff:⟺ longrightarrow:⟶ longleftarrow:⟵ Longrightarrow:⟹ Longleftarrow:⟸ longleftrightarrow:⟷
+  Longleftrightarrow:⟺ mapsto:↦ longmapsto:⟼ hookrightarrow:↪ hookleftarrow:↩ uparrow:↑ downarrow:↓ updownarrow:↕ Uparrow:⇑ Downarrow:⇓ nearrow:↗ searrow:↘ swarrow:↙ nwarrow:↖ rightleftharpoons:⇌ leftrightharpoons:⇋
+  rightharpoonup:⇀ leftharpoonup:↼ rightsquigarrow:⇝ leadsto:⇝ therefore:∴ because:∵ forall:∀ exists:∃ nexists:∄ neg:¬ lnot:¬`);
+const TEX_BIG = pairs("sum:∑ prod:∏ coprod:∐ bigcup:⋃ bigcap:⋂ bigvee:⋁ bigwedge:⋀ bigoplus:⨁ bigotimes:⨂ bigodot:⨀ biguplus:⨄ bigsqcup:⨆");
+const TEX_INT = pairs("int:∫ iint:∬ iiint:∭ oint:∮ oiint:∯");
+const TEX_FENCE = plain({ "(": "(", ")": ")", "[": "[", "]": "]", "/": "/", "|": "|", "<": "⟨", ">": "⟩", ".": "", "\\{": "{", "\\}": "}", "\\|": "‖", "\\backslash": "∖",
+  ...Object.fromEntries(words("lbrace:{ rbrace:} lbrack:[ rbrack:] langle:⟨ rangle:⟩ lfloor:⌊ rfloor:⌋ lceil:⌈ rceil:⌉ vert:| lvert:| rvert:| Vert:‖ lVert:‖ rVert:‖ lgroup:⟮ rgroup:⟯ uparrow:↑ downarrow:↓").map(x => ["\\" + x.split(":")[0], x.split(":")[1]])) });
+const TEX_FN = new Set(words("sin cos tan cot sec csc arcsin arccos arctan arccot sinh cosh tanh coth log ln lg exp dim ker hom arg deg tr rank sgn sign erf diag span Var Cov"));
+const TEX_LIM = plain({ ...Object.fromEntries(words("lim max min sup inf det gcd lcm Pr argmax argmin").map(x => [x, x])), limsup: "lim\u202fsup", liminf: "lim\u202finf" });
+const TEX_SPACE = plain({ ",": .167, ":": .222, ">": .222, ";": .278, "!": -.167, " ": .25, thinspace: .167, medspace: .222, thickspace: .278, negthinspace: -.167, enspace: .5, quad: 1, qquad: 2 });
+const TEX_ACCENT = pairs("hat:ˆ widehat:ˆ bar:¯ vec:→ overrightarrow:→ overleftarrow:← dot:˙ ddot:¨ dddot:⃛ tilde:~ widetilde:~ check:ˇ breve:˘ acute:´ grave:` mathring:˚ overbrace:⏞ underbrace:⏟");
+const TEX_WIDE = new Set(words("widehat overrightarrow overleftarrow widetilde overbrace underbrace"));
+const TEX_FONT = plain({ mathrm: "rm", mathit: "it", mathnormal: "it", mathbf: "bf", boldsymbol: "bi", bm: "bi", mathbb: "bb", mathcal: "cal", mathscr: "cal", mathfrak: "frak", mathsf: "sf", mathtt: "tt" });
+const TEX_TEXT = plain({ text: "", textrm: "", textnormal: "", mbox: "", textbf: "bold", textit: "italic", emph: "italic", texttt: "mono", textsf: "" });
+const TEX_ENV = plain({ matrix: "", smallmatrix: "", pmatrix: "()", bmatrix: "[]", Bmatrix: "{}", vmatrix: "||", Vmatrix: "‖‖", array: "", cases: "{", dcases: "{", rcases: " }",
+  aligned: "", align: "", alignat: "", alignedat: "", split: "", eqnarray: "", gather: "", gathered: "", equation: "", multline: "" });
+/* Where the bold, double-struck and other letters start in Unicode: capitals, small letters, digits */
+const LETTERS = { bf: [0x1D400, 0x1D41A, 0x1D7CE], bi: [0x1D468, 0x1D482, 0x1D7CE], cal: [0x1D49C, 0x1D4B6], frak: [0x1D504, 0x1D51E], bb: [0x1D538, 0x1D552, 0x1D7D8], sf: [0x1D5A0, 0x1D5BA, 0x1D7E2], tt: [0x1D670, 0x1D68A, 0x1D7F6] };
+const ODD_LETTERS = { cal: pairs("B:ℬ E:ℰ F:ℱ H:ℋ I:ℐ L:ℒ M:ℳ R:ℛ e:ℯ g:ℊ o:ℴ"), frak: pairs("C:ℭ H:ℌ I:ℑ R:ℜ Z:ℨ"), bb: pairs("C:ℂ H:ℍ N:ℕ P:ℙ Q:ℚ R:ℝ Z:ℤ") };
+function styled(text, font) {
+  const at = LETTERS[font];
+  return !at ? text : [...text].map(c => {
+    const n = c.codePointAt(0), put = (start, first) => String.fromCodePoint(start + n - first);
+    if (ODD_LETTERS[font]?.[c]) return ODD_LETTERS[font][c];
+    if (/[A-Z]/.test(c)) return put(at[0], 65);
+    if (/[a-z]/.test(c)) return put(at[1], 97);
+    if (/\d/.test(c) && at[2]) return put(at[2], 48);
+    if (/[Α-Ω]/.test(c) && font[0] === "b" && font !== "bb") return put(font === "bi" ? 0x1D71C : 0x1D6A8, 0x391);
+    if (/[α-ω]/.test(c) && font[0] === "b" && font !== "bb") return put(font === "bi" ? 0x1D736 : 0x1D6C2, 0x3B1);
+    return c;
+  }).join("");
+}
+function ml(tag, attrs, ...kids) {
+  const node = document.createElementNS("http://www.w3.org/1998/Math/MathML", tag);
+  for (const k in attrs) node.setAttribute(k, attrs[k]);
+  node.append(...kids);
+  return node;
+}
+class Tex {
+  constructor(s) { this.s = s; this.i = 0; this.depth = 0; }
+  fail(why) { throw new SyntaxError(why); }
+  skip() { while (/\s/.test(this.s[this.i] || "")) this.i++; }
+  /* The next piece: a command with its backslash, or one character */
+  peek() {
+    this.skip();
+    const s = this.s, i = this.i;
+    return s[i] !== "\\" ? String.fromCodePoint(s.codePointAt(i) || 0).replace("\0", "") : s.slice(i).match(/^\\(?:[a-zA-Z]+|[^])/)?.[0] ?? this.fail("lone backslash");
+  }
+  next() { const t = this.peek(); this.i += t.length; return t; }
+  eat(t) { if (this.peek() !== t) return false; this.i += t.length; return true; }
+  need(t) { if (!this.eat(t)) this.fail("no " + t); }
+  /* {…} as plain text */
+  raw() {
+    this.need("{");
+    const from = this.i;
+    for (let open = 1; this.i < this.s.length; this.i++) {
+      const c = this.s[this.i];
+      if (c === "\\") this.i++;
+      else if (c === "{") open++;
+      else if (c === "}" && !--open) return this.s.slice(from, this.i++);
+    }
+    this.fail("no }");
+  }
+  optional() {
+    if (this.peek() !== "[") return null;
+    const end = this.s.indexOf("]", this.i);
+    if (end < 0) this.fail("no ]");
+    const text = this.s.slice(this.i + 1, end);
+    this.i = end + 1;
+    return text;
+  }
+  inner(text) { const t = new Tex(text); t.depth = this.depth; return t.all(); }
+  all() {
+    const rows = [this.row()];
+    while (this.eat("\\\\")) if (this.peek()) rows.push(this.row());
+    if (this.peek()) this.fail("extra " + this.peek());
+    return rows.length === 1 ? rows[0] : ml("mtable", { displaystyle: true }, ...rows.map(x => ml("mtr", {}, ml("mtd", {}, x))));
+  }
+  /* One argument: {…} or a single symbol */
+  arg() {
+    if (this.eat("{")) { const row = this.row(); this.need("}"); return row; }
+    const c = this.peek();
+    if (!c || /^[}&^_]$/.test(c)) this.fail("no argument");
+    if (/\d/.test(c)) { this.i++; return ml("mn", {}, c); }
+    return this.atom() || ml("mrow");
+  }
+  row() {
+    if (++this.depth > 60) this.fail("too deep");
+    const kids = [];
+    for (let t; (t = this.peek()) && !/^(?:[}&]|\\\\|\\right|\\middle|\\end|\\cr)$/.test(t);) {
+      if (/^\\(display|text|script|scriptscript)style$/.test(t)) {   // changes everything up to the end of the group
+        this.next();
+        kids.push(ml("mstyle", { displaystyle: t === "\\displaystyle", ...t.includes("script") && { scriptlevel: t === "\\scriptstyle" ? 1 : 2 } }, this.row()));
+        break;
+      }
+      if (t === "\\color") { this.next(); const color = this.raw(); kids.push(ml("mstyle", { mathcolor: color }, this.row())); break; }
+      const node = this.scripts(this.atom()), last = kids.at(-1);
+      if (!node) continue;
+      const opens = last?.textContent === "|" && kids.filter(x => x.textContent === "|").length % 2;
+      const free = !last || last.localName === "mo" && (!last.closes || opens);   // nothing on the left for a minus to subtract from
+      if (free && node.localName === "mo" && /^[+−±∓]$/.test(node.textContent)) node.setAttribute("form", "prefix");
+      const fn = node.fn;
+      if (fn) {
+        fn.setAttribute("lspace", free ? "0" : ".167em");
+        fn.setAttribute("rspace", /^(?:[([)\]},&]|\\left|\\right|\\big.*|)$/.test(this.peek()) ? "0" : ".167em");
+      }
+      kids.push(node);
+    }
+    this.depth--;
+    return kids.length === 1 ? kids[0] : ml("mrow", {}, ...kids);
+  }
+  scripts(base) {
+    let sub, sup, primes = "", limits = base?.limits;
+    for (;;) {
+      if (this.eat("\\limits")) limits = "always";
+      else if (this.eat("\\nolimits")) limits = "";
+      else if (this.eat("'")) primes += "′";
+      else if (this.eat("_")) { if (sub) this.fail("two indexes"); sub = this.arg() || ml("mrow"); }
+      else if (this.eat("^")) { if (sup) this.fail("two powers"); sup = this.arg() || ml("mrow"); }
+      else break;
+    }
+    const prime = () => ml("mo", { lspace: 0, rspace: 0 }, primes);
+    if (primes) sup = sup ? ml("mrow", {}, prime(), sup) : prime();
+    if (!sub && !sup) return base;
+    base ||= ml("mrow");
+    if (limits === "always" && base.localName === "mo") base.setAttribute("movablelimits", "false");
+    const tags = limits ? ["munder", "mover", "munderover"] : ["msub", "msup", "msubsup"];
+    return Object.assign(ml(tags[sub && sup ? 2 : sup ? 1 : 0], {}, base, ...[sub, sup].filter(Boolean)), { fn: base.fn });
+  }
+  fence(stretchy, size) {
+    const t = this.next(), c = TEX_FENCE[t] ?? this.fail("not a bracket: " + t);
+    return c ? this.bracket(c, { stretchy, ...size && { minsize: size, maxsize: size } }) : ml("mrow");
+  }
+  bracket(c, attrs = { stretchy: false }) { return Object.assign(ml("mo", { ...attrs, lspace: 0, rspace: 0 }, c), { closes: /[)\]}⟩⌋⌉|‖]/.test(c) }); }
+  func(name, limits) {
+    const node = ml("mo", limits ? { movablelimits: true } : {}, name);
+    return Object.assign(node, { fn: node, limits });
+  }
+  font(node, font) {
+    for (const x of [node, ...node.querySelectorAll("*")]) {
+      if (!/^(mi|mn|mo)$/.test(x.localName)) continue;
+      if (font === "rm" && x.localName === "mi") x.setAttribute("mathvariant", "normal");
+      else x.textContent = styled(x.textContent, font);
+    }
+    return node;
+  }
+  words(text, look) {
+    const parts = text.split(/(?<!\\)\$/);
+    if (parts.length % 2 === 0) this.fail("no $");
+    const nodes = parts.map((x, k) => k % 2 ? this.inner(x) : x && ml("mtext", look ? { class: look } : {}, x.replace(/\\([%$&#_{}])/g, "$1").replace(/\\ |~|\s+/g, "\u00a0"))).filter(Boolean);
+    if (/\\[a-zA-Z]/.test(parts.filter((x, k) => k % 2 === 0).join(""))) this.fail("a command inside text");
+    return nodes.length === 1 ? nodes[0] : ml("mrow", {}, ...nodes);
+  }
+  table(env) {
+    const name = env.replace("*", ""), around = TEX_ENV[name] ?? this.fail("unknown " + env), lines = /^(align|split|eqnarray)/.test(name), rows = [];
+    if (name === "array") this.optional();
+    const cols = name === "array" ? this.raw() : (name.startsWith("alignat") || name === "alignedat") && this.raw() && "", bars = [], sides = [];
+    for (const c of cols || "") if (c === "|") bars.push(sides.length); else if (/[lcr]/.test(c)) sides.push({ l: "left", c: "center", r: "right" }[c]);
+    for (let row = [], line = false; ;) {
+      while (this.eat("\\hline")) line = true;
+      if (this.peek() === "\\end" && !row.length) { if (line && rows.length) rows.at(-1).classList.add("under"); break; }
+      const k = row.length, cell = this.row(), first = cell.localName === "mrow" ? cell.firstElementChild : cell;
+      if (lines && k % 2 && first?.localName === "mo" && cell !== first) first.setAttribute("form", "infix");
+      const side = lines ? (k % 2 ? "left" : "right") : /cases/.test(name) ? "left" : sides[k];
+      row.push(ml("mtd", { class: [side, lines && "line", lines && k && k % 2 === 0 && "gap", bars.includes(k) && "bar", bars.includes(k + 1) && k + 1 === sides.length && "bar-after"].filter(Boolean).join(" ") }, cell));
+      if (this.eat("&")) continue;
+      rows.push(ml("mtr", line ? { class: "over" } : {}, ...row));
+      row = []; line = false;
+      if (this.eat("\\\\") || this.eat("\\cr")) { if (/^\s*\[-?[\d.]+\s*[a-z]+\]/.test(this.s.slice(this.i))) this.optional(); continue; }
+      break;
+    }
+    this.need("\\end");
+    if (this.raw() !== env) this.fail("wrong \\end");
+    if (!rows.length) this.fail("empty table");
+    const table = ml("mtable", { displaystyle: lines || /^(gather|equation|multline|[dr]cases)/.test(name) }, ...rows), side = c => c?.trim() ? this.bracket(c, { stretchy: true, fence: true }) : "";
+    if (name === "smallmatrix") return ml("mstyle", { scriptlevel: 1 }, table);
+    return around ? ml("mrow", {}, side(around[0]), table, side(around[1])) : table;
+  }
+  atom() {
+    const t = this.next(), name = t.slice(1);
+    if (t === "{") { const row = this.row(); this.need("}"); if (row.localName === "mo") { row.setAttribute("lspace", 0); row.setAttribute("rspace", 0); } return row.localName === "mo" ? ml("mrow", {}, row) : row; }
+    if (t[0] !== "\\") {
+      if (/[\d]/.test(t)) {
+        const more = this.s.slice(this.i).match(/^\d*(?:,\d{3}(?!\d))*(?:\.\d+)?/)[0];
+        this.i += more.length;
+        return ml("mn", {}, t + more);
+      }
+      if (/[a-zA-Z]/.test(t)) return ml("mi", {}, t);
+      if (/\p{L}/u.test(t)) {   // words in other alphabets, but single Greek letters
+        const more = /[\u0370-\u03ff]/.test(t) ? "" : this.s.slice(this.i).match(/^(?:(?![a-zA-Z\u0370-\u03ff])\p{L})*/u)[0];
+        this.i += more.length;
+        return ml("mi", more ? {} : { mathvariant: "normal" }, t + more);
+      }
+      if ("()[]".includes(t)) return this.bracket(t);
+      if (t === "|") return this.bracket(t);
+      if (t === "~") return ml("mspace", { width: ".25em" });
+      if (t === "^" || t === "_" || t === "'") { this.i--; return ml("mrow"); }
+      if (t === "#" || t === "$") this.fail("stray " + t);
+      if (t === ":" && this.s[this.i] === "=") { this.i++; return ml("mo", {}, ":="); }
+      if (t === "." || t === "/") return ml("mo", { lspace: 0, rspace: 0, stretchy: false }, t);
+      if (t === "%" || t === "°" || t === "…" || t === "∞") return ml("mi", { mathvariant: "normal" }, t);
+      return Object.assign(ml("mo", {}, { "-": "−", "*": "∗" }[t] || t), { closes: t === "!" });
+    }
+    if (TEX_SPACE[name] !== undefined) return ml("mspace", { width: TEX_SPACE[name] + "em" });
+    if (/^\s$/.test(name)) return ml("mspace", { width: ".25em" });
+    if (TEX_ID[name]) return ml("mi", /^[a-z]/.test(name) && /[α-ωϑϕϖϱϵ]/.test(TEX_ID[name]) ? {} : { mathvariant: "normal" }, TEX_ID[name]);
+    if (TEX_FN.has(name)) return this.func(name);
+    if (TEX_LIM[name]) return this.func(TEX_LIM[name], "yes");
+    if (TEX_BIG[name]) return Object.assign(ml("mo", { movablelimits: true, largeop: true }, TEX_BIG[name]), { limits: "yes" });
+    if (TEX_INT[name]) return ml("mo", { largeop: true }, TEX_INT[name]);
+    if (TEX_OP[name]) return ml("mo", /arrow|^to$|^gets$/.test(name) ? { stretchy: false } : {}, TEX_OP[name]);
+    if (name === "mid") return ml("mo", { stretchy: false, lspace: ".278em", rspace: ".278em" }, "|");
+    if (TEX_FENCE[t]) return this.bracket(TEX_FENCE[t]);
+    if (/^[%$&#_]$/.test(name)) return ml("mi", { mathvariant: "normal" }, name);
+    if (TEX_ACCENT[name]) {
+      const under = name.startsWith("under"), wide = TEX_WIDE.has(name), brace = name.endsWith("brace"), body = this.arg();
+      return Object.assign(ml(under ? "munder" : "mover", { [under ? "accentunder" : "accent"]: false }, body, ml("mo", { stretchy: wide }, TEX_ACCENT[name])), { limits: brace ? "yes" : "" });
+    }
+    if (TEX_FONT[name]) {
+      const font = TEX_FONT[name], word = this.peek() === "{" && this.s.slice(this.i).match(/^\{\s*([\p{L}\d]{2,})\s*\}/u);
+      if (word && font !== "bi" && font !== "it") { this.i += word[0].length; return ml("mi", { mathvariant: "normal" }, styled(word[1], font)); }
+      return this.font(this.arg(), font);
+    }
+    if (name in TEX_TEXT) return this.words(this.raw(), TEX_TEXT[name]);
+    if (/^[bB]igg?[lrm]?$/.test(name)) return this.fence(true, { big: 1.2, Big: 1.8, bigg: 2.4, Bigg: 3 }[name.replace(/[lrm]$/, "")] + "em");
+    switch (name) {
+      case "frac": case "cfrac": case "dfrac": case "tfrac": {
+        const frac = ml("mfrac", {}, this.arg(), this.arg());
+        return name === "frac" ? frac : ml("mstyle", { displaystyle: name !== "tfrac", scriptlevel: name === "tfrac" ? 1 : 0 }, frac);
+      }
+      case "binom": case "dbinom": case "tbinom": return ml("mrow", {}, this.bracket("(", { stretchy: true }), ml("mfrac", { linethickness: 0 }, this.arg(), this.arg()), this.bracket(")", { stretchy: true }));
+      case "sqrt": { const n = this.optional(), body = this.arg(); return n ? ml("mroot", {}, body, this.inner(n)) : ml("msqrt", {}, body); }
+      case "left": {
+        const row = ml("mrow", {}, this.fence(true));
+        for (;;) {
+          row.append(this.row());
+          if (this.eat("\\middle")) { row.append(this.fence(true)); continue; }
+          this.need("\\right");
+          row.append(this.fence(true));
+          return row;
+        }
+      }
+      case "begin": { if (++this.depth > 60) this.fail("too deep"); const table = this.table(this.raw()); this.depth--; return table; }
+      case "stackrel": case "overset": { const top = this.arg(), base = this.arg(); return ml("mover", {}, base, top); }
+      case "underset": { const low = this.arg(), base = this.arg(); return ml("munder", {}, base, low); }
+      case "substack": return ml("mtable", { class: "tight" }, ...this.raw().split("\\\\").map(x => ml("mtr", {}, ml("mtd", {}, this.inner(x)))));
+      case "xrightarrow": case "xleftarrow": {
+        const low = this.optional(), top = this.arg(), arrow = ml("mo", { stretchy: true }, name === "xrightarrow" ? "→" : "←"), pad = x => ml("mrow", {}, ml("mspace", { width: ".5em" }), x, ml("mspace", { width: ".5em" }));
+        return low ? ml("munderover", {}, arrow, pad(this.inner(low)), pad(top)) : ml("mover", {}, arrow, pad(top));
+      }
+      case "operatorname": { const star = this.eat("*"); return this.func(this.raw().replace(/\\[,; ]/g, "\u202f").replace(/^.*\\.*$/, () => this.fail("a command in a name")), star ? "yes" : ""); }
+      case "not": { const node = this.atom(); if (node?.localName !== "mo") this.fail("nothing to cross out"); node.textContent = (node.textContent + "\u0338").normalize("NFC"); return node; }
+      case "colon": return ml("mo", { lspace: 0, rspace: ".278em" }, ":");
+      case "bmod": return ml("mo", { lspace: ".222em", rspace: ".222em" }, "mod");
+      case "pmod": return ml("mrow", {}, ml("mspace", { width: ".5em" }), this.bracket("("), ml("mo", { lspace: 0, rspace: ".333em" }, "mod"), this.arg(), this.bracket(")"));
+      case "textcolor": { const color = this.raw(); return ml("mstyle", { mathcolor: color }, this.arg()); }
+      case "boxed": case "fbox": return ml("mrow", { class: "boxed" }, name === "fbox" ? this.words(this.raw()) : this.arg());
+      case "overline": case "underline": case "cancel": case "bcancel": return ml("mrow", { class: name }, this.arg());
+      case "phantom": return ml("mphantom", {}, this.arg());
+      case "mathrel": case "mathbin": case "mathop": case "mathord": case "mathstrut": return name === "mathstrut" ? null : Object.assign(this.arg(), name === "mathop" && { limits: "yes" });
+      case "hspace": { this.eat("*"); const [, n, unit] = this.raw().match(/^\s*(-?[\d.]+)\s*(em|ex|pt|px|cm|mm)\s*$/) || this.fail("a bad length"); return ml("mspace", { width: n + unit }); }
+      case "tag": { this.eat("*"); return ml("mrow", {}, ml("mspace", { width: "2em" }), this.words("(" + this.raw() + ")")); }
+      case "label": this.raw(); return null;
+      case "nonumber": case "notag": case "allowbreak": case "displaylimits": case "/": return null;
+    }
+    this.fail("unknown " + t);
+  }
+}
+/* The formula, or null when it can't be drawn */
+function formula(tex, block) {
+  if (typeof MathMLElement === "undefined" || !tex.trim() || tex.length > 20000) return null;
+  try {
+    const math = ml("math", { ...block && { display: "block" }, alttext: tex.trim() }, new Tex(tex).all());
+    return block ? el("span", "formula", math) : math;
+  } catch { return null; }
+}
+
 /* ── Markdown. Text from the model only ever becomes text nodes ── */
+/* $…$ is a formula only when the dollars hug it, so that "$10 and $20" stays a price */
+const MATH = /\n?\$\$(?:\\[^]|[^$\\])+\$\$\n?|\n?\\\[(?:(?!\n\s*\n)[^])+?\\\]\n?|\\\((?:(?!\n\s*\n)[^])+?\\\)|(?<![\\$\w])\$(?![\s$])(?:\\.|[^$\\\n])+?(?<!\s)\$(?![\w$])/.source;
+const INLINE = new RegExp("(`[^`\\n]+`|" + MATH + String.raw`|\\\$|\*\*[^\n]+?\*\*|~~[^~\n]+~~|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|(?<![\w*])\*[^*\s][^*\n]*\*(?![\w*]))`);
 function inline(s) {
-  return s.split(/(`[^`\n]+`|\*\*[^\n]+?\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|(?<![\w*])\*[^*\s][^*\n]*\*(?![\w*]))/).map((x, i) => {
+  return s.split(INLINE).map((x, i) => {
     if (i % 2 === 0) return x;
     if (x[0] === "`") return el("code", "", x.slice(1, -1));
+    if (x === "\\$") return "$";
+    const tex = x.trim();
+    if (/^(?:\$\$|\\\[)/.test(tex)) return formula(tex.slice(2, -2), true) || x;
+    if (x.startsWith("\\(")) return formula(x.slice(2, -2)) || x;
+    if (x[0] === "$") {
+      const body = x.slice(1, -1), prose = !/[\\^_={}]/.test(body) && /(?:^[\d.,]+|\p{L}{2,})\s+\p{L}{2,}/u.test(body);
+      return !prose && formula(body) || x;
+    }
     if (x.startsWith("**")) return el("b", "", ...inline(x.slice(2, -2)));
-    if (x[0] === "*") return el("i", "", x.slice(1, -1));
+    if (x[0] === "~") return el("s", "", ...inline(x.slice(2, -2)));
+    if (x[0] === "*") return el("i", "", ...inline(x.slice(1, -1)));
     const [, text, href] = x.match(/^\[(.+)\]\((.+)\)$/);
     return Object.assign(el("a", "", text), { href, target: "_blank", rel: "noopener noreferrer", title: href });
   });
 }
+/* A formula on lines of its own: $$…$$, \[…\] or \begin{…}…\end{…} */
+const MATH_OPEN = /^\s*(\$\$|\\\[|\\begin\{(?:equation|align|alignat|gather|multline|eqnarray|aligned|gathered|split|[pbBvV]?matrix|cases|array)\*?\})/;
+function mathBlock(lines, from) {
+  const open = lines[from].match(MATH_OPEN)?.[1], env = open?.startsWith("\\b"), close = env ? open.replace("begin", "end") : open === "$$" ? "$$" : "\\]";
+  if (!open) return null;
+  let tex = env ? open : "";
+  for (let i = from; i < lines.length; i++) {
+    const line = i === from ? lines[i].trim().slice(open.length) : lines[i], at = line.indexOf(close);
+    if (i > from && !line.trim() || FENCE.test(line)) return null;
+    if (at < 0) { tex += line + "\n"; continue; }
+    const tail = line.slice(at + close.length).trim();
+    if (tail && !/^[.,;:]$/.test(tail)) return null;
+    return { next: i + 1, node: formula(tex + line.slice(0, at) + (env ? close : "") + tail, true) || el("p", "", lines.slice(from, i + 1).join("\n")) };
+  }
+  return null;   // still being written
+}
 const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/, FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/, RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const TABLE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/;
-const cells = line => line.trim().replace(/^\||\|$/g, "").split("|").map(x => x.trim());
+const CELL = new RegExp("(`[^`]+`|" + MATH + String.raw`)|\\\||\|`, "g");
+/* The cells of a table row. A line inside a formula or code doesn't divide them */
+const cells = line => line.trim().replace(CELL, (x, whole) => whole || (x === "|" ? "\0" : "|")).replace(/^\0|\0$/g, "").split("\0").map(x => x.trim());
 function markdown(text, actions) {
   const lines = text.split("\n"), out = [], indent = s => s.match(/^\s*/)[0].length;
-  const starts = (l, next) => FENCE.test(l) || /^#{1,6}\s/.test(l) || RULE.test(l) || ITEM.test(l) || /^\s*>/.test(l) || (l.includes("|") && TABLE.test(next || ""));
+  const starts = (l, next) => FENCE.test(l) || /^#{1,6}\s/.test(l) || RULE.test(l) || ITEM.test(l) || MATH_OPEN.test(l) || /^\s*>/.test(l) || (l.includes("|") && TABLE.test(next || ""));
   for (let i = 0; i < lines.length;) {
     const line = lines[i], fence = line.match(FENCE), head = line.match(/^(#{1,6})\s+(.*)$/), item = line.match(ITEM);
     if (!line.trim()) { i++; continue; }
+    const math = mathBlock(lines, i);
+    if (math) { out.push(math.node); i = math.next; continue; }
     if (fence) {
       const body = [], pad = indent(line), before = lines.slice(Math.max(0, i - 2), i).join(" ");
       for (i++; i < lines.length && !(lines[i].trim().startsWith(fence[1]) && !lines[i].trim().replace(/[`~]/g, "")); i++) body.push(lines[i].slice(Math.min(pad, indent(lines[i]))));
@@ -1055,12 +1380,14 @@ function markdown(text, actions) {
       while (i < lines.length) {
         const m = lines[i].match(ITEM);
         if (!m || m[1].length > base + 1 || m[1].length < base || /\d/.test(m[2]) !== (list.tagName === "OL")) break;
-        const body = [m[3]], inner = m[0].length - m[3].length;
+        const task = m[3].match(/^\[([ xX])\]\s+(.*)$/), body = [task ? task[2] : m[3]], inner = m[0].length - m[3].length;
         for (i++; i < lines.length; i++) {
           if (lines[i].trim() ? indent(lines[i]) <= base : !(lines[i + 1]?.trim() && indent(lines[i + 1]) > base)) break;
           body.push(lines[i].slice(Math.min(inner, indent(lines[i]))));
         }
-        list.append(el("li", "", ...markdown(body.join("\n"), actions)));
+        const li = el("li", task ? "task" : "", ...markdown(body.join("\n"), actions));
+        if (task) li.prepend(Object.assign(el("input"), { type: "checkbox", checked: task[1] !== " ", disabled: true }));
+        list.append(li);
         while (i < lines.length && !lines[i].trim() && ITEM.test(lines[i + 1] || "")) i++;
       }
       out.push(list);
@@ -1069,7 +1396,8 @@ function markdown(text, actions) {
       for (; i < lines.length && /^\s*>/.test(lines[i]); i++) body.push(lines[i].replace(/^\s*>\s?/, ""));
       out.push(el("blockquote", "", ...markdown(body.join("\n"), actions)));
     } else if (line.includes("|") && TABLE.test(lines[i + 1] || "")) {
-      const table = el("table"), row = (tag, l) => el("tr", "", ...cells(l).map(x => el(tag, "", ...inline(x))));
+      const table = el("table"), side = cells(lines[i + 1]).map(x => /^:-+:$/.test(x) ? "center" : /-:$/.test(x) ? "right" : "");
+      const row = (tag, l) => el("tr", "", ...cells(l).map((x, k) => { const cell = el(tag, "", ...inline(x)); cell.style.textAlign = side[k] || ""; return cell; }));
       table.append(row("th", line));
       for (i += 2; i < lines.length && lines[i].includes("|"); i++) table.append(row("td", lines[i]));
       out.push(el("div", "scroll", table));
