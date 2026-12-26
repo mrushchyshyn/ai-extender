@@ -2066,7 +2066,7 @@ class Run(threading.Thread):
             now = self.first + len(self.events)
             if since is not None and self.first <= since <= now:
                 self.lock.wait_for(lambda: self.first + len(self.events) > since or not self.live, wait)
-        if self.live:
+        if self.live and since is not None:
             time.sleep(0.04)   # several pieces go together
         with self.lock:
             now = self.first + len(self.events)
@@ -2795,8 +2795,9 @@ class App:
             if not compact:
                 run.model()   # says at once if the model can't use tools
             self.runs[chat["id"]] = run
+        state = run.watch()   # before the start, so that everything the agent does comes as news
         run.start()
-        return run.watch()
+        return state
 
     def run_of(self, data):
         run = self.runs.get(data.get("id"))
