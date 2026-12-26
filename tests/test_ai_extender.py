@@ -19,8 +19,10 @@ spec = importlib.util.spec_from_file_location("cli", Path(ax.__file__).with_name
 cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
 
-MODEL = {"id": "m/x", "name": "M: X", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}
+MODEL = {"id": "m/x", "name": "M: X", "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+         "supported_parameters": ["tools"], "context_length": 200000}
 seen = []
+script = []   # what the model answers to an agent: (text, [(tool, arguments)])
 
 
 TEXT = "four word text here " * 5
@@ -60,7 +62,13 @@ class FakeOpenRouter(BaseHTTPRequestHandler):
         if self.path in STREAMS:
             return self.reply(b"".join(b"event: " + e["type"].encode() + b"\ndata: " + json.dumps(e).encode() + b"\n\n"
                                        for e in STREAMS[self.path]))
-        if body["messages"][0]["content"] == "fail":
+        if script:
+            text, calls = script.pop(0) if "tools" in body else ("SUMMARY", [])
+            delta = {"content": text, "tool_calls": [{"index": i, "id": f"c{len(seen)}{i}", "type": "function", "function": {
+                "name": name, "arguments": json.dumps(args)}} for i, (name, args) in enumerate(calls)]}
+            return self.reply(b"data: " + json.dumps({"choices": [{"delta": delta}], "usage": {
+                "prompt_tokens": ax.est_prompt(body), "completion_tokens": 20, "cost": 0.001}}).encode() + b"\n\ndata: [DONE]\n\n")
+        if body["messages"][-1]["content"] == "fail":
             return self.reply(b'{"error": {"message": "bad key", "code": 401}}', 401)
         # 100 estimated tokens, 140 real ones
         parts = [{"choices": [{"delta": {"content": "four word text here "}}]} for _ in range(20)]
@@ -181,6 +189,39 @@ class Proxy(Base):
         self.assertEqual(seen[-1]["model"], "m/x")
         self.assertNotIn("models", seen[-1])
 
+    def test_budget_never_pauses(self):
+        engine, port = self.engine(read_tps=1000, write_tps=200)
+        lane = engine.lanes[ax.profile_key(engine.cfg)]
+        lane.paid_until = time.monotonic() + ax.EVEN_OUT   # so the answer comes twice as slowly, but at once
+        start = time.monotonic()
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        c.request("POST", "/v1/chat/completions", json.dumps(message(provider={"order": ["dear"], "ignore": ["z"]})))
+        r = c.getresponse()
+        r.readline()
+        self.assertLess(time.monotonic() - start, 0.5)
+        r.read()
+        c.close()
+        self.assertAlmostEqual(time.monotonic() - start, 1.4, delta=0.4)   # 140 / 200 * 2
+        self.assertEqual(seen[-1]["provider"], {"ignore": ["z"], "sort": "price"})
+
+    def test_dear_provider_is_slower(self):
+        engine = ax.Engine(ax.clean_config({"model": "m/x", "budget_month": 26.784, "hours_per_day": 24, "write_tps": 5}),
+                           ax.Usage(self.dir / "u.json"), lambda text: None)   # $0.00001 a second
+        engine.prices = {"m/x": MODEL}
+        offer = lambda name, prompt, answer, *overrides: {"name": name, "slug": name.lower(), "tier": None, "down": False, "pricing": {
+            "prompt": prompt, "completion": answer, "overrides": overrides}}
+        engine.offers["m/x"] = {"again": time.monotonic() + 99, "loading": None, "list": [
+            offer("Reader", 0.000005, 0.000001), offer("Dear", 0.000003, 0.000008),
+            offer("Cheap", 0.0000005, 0.0000005, {"min_prompt_tokens": 50000, "prompt": 0.000009})]}
+        self.assertAlmostEqual(engine.token_seconds(engine.cfg, 100)[1], 0.2)
+        self.assertAlmostEqual(engine.token_seconds(engine.cfg, 100, "Dear")[0], 0.3)   # it reads more slowly too
+        self.assertAlmostEqual(engine.token_seconds(engine.cfg, 100, "Dear")[1], 0.8)
+        self.assertAlmostEqual(engine.token_seconds(engine.cfg, 100, "Cheap")[1], 0.05)
+        order = lambda tokens_in: [o["name"] for o in engine.cheapest(engine.cfg, tokens_in)]
+        self.assertEqual(order(100), ["Cheap", "Reader", "Dear"])
+        self.assertEqual(order(10000), ["Cheap", "Dear", "Reader"])   # with a long prompt its price matters more
+        self.assertEqual(order(60000), ["Dear", "Reader", "Cheap"])   # and some prices are higher then
+
     def test_errors_are_passed_on(self):
         _, port = self.engine()
         self.assertEqual(post(port, "/v1/chat/completions", message("fail"))[0], 401)
@@ -210,6 +251,7 @@ class Program(Base):
         self.app.load_models()
         server, stopped = self.app.engine.listen(0, ax.AppHandler, app=self.app)
         self.port = server.server_port
+        self.app.address = f"127.0.0.1:{self.port}"
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.addCleanup(stopped.set)
@@ -265,26 +307,67 @@ class Program(Base):
         self.assertEqual(names(""), ["Fast One", "Slow One", "Free"])
         self.assertEqual(names("one slow"), ["Slow One"])
 
-    def test_terminal_files(self):
-        blocks = cli.code_blocks("Save as `src/a.py`:\n```python\nx = 1\n\ny = 2\n```\n\n1. Page\n   ```html\n   <p>\n   ```\n```js\nnot finished")
-        self.assertEqual(blocks, [("python", "x = 1\n\ny = 2", "src/a.py"), ("html", "<p>", "index.html")])
-        chat = cli.Cli(cli.Program(f"http://127.0.0.1:{self.port}/?app={self.app.token}"))
-        chat.open_folder(str(self.dir))
-        (self.dir / "a.txt").write_text("text", encoding="utf-8")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(chat.with_files("see @a.txt, me@a.txt"), "File `a.txt`:\n```txt\ntext\n```\n\nsee @a.txt, me@a.txt")
-            chat.write("new/b.py", "x")
-            for path in ("../b.py", "C:/b.py", ""):
-                self.assertRaises(cli.Failure, chat.write, path, "x")
-            ax.CONFIG_FILE.write_text("{}", encoding="utf-8")
-            self.assertRaises(cli.Failure, chat.add_file, ax.CONFIG_FILE.name)
-        self.assertEqual((self.dir / "new" / "b.py").read_text(encoding="utf-8"), "x\n")
-
-    def test_terminal_profiles(self):
+    def terminal(self):
+        """The CLI agent in a folder of its own."""
+        script.clear()
+        attach = ax.ATTACH_FILE, ax.COPIES_DIR
+        ax.ATTACH_FILE, ax.COPIES_DIR = self.dir / "attach.json", self.dir / "copies"
+        self.addCleanup(lambda: (setattr(ax, "ATTACH_FILE", attach[0]), setattr(ax, "COPIES_DIR", attach[1])))
         chat = cli.Cli(cli.Program(f"http://127.0.0.1:{self.port}/?app={self.app.token}"))
         chat.config(api_key="k", model="m/x")
         chat.set_profile(100000, 24)
+        (self.dir / "work").mkdir()
+        chat.open_folder(str(self.dir / "work"))
         chat.new_chat()
+        return chat
+
+    def test_agent_changes_files_and_puts_them_back(self):
+        chat = self.terminal()
+        file = self.dir / "work" / "sub" / "a.txt"
+        script[:] = [("Look", [("write_file", {"path": "sub/a.txt", "content": "one\n"})]),
+                     ("", [("edit_file", {"path": "sub/a.txt", "old": "one", "new": "two"}), ("write_file", {"path": "../out.txt", "content": "x"})]),
+                     ("All done", [])]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(chat.send("do it"))
+            self.assertEqual(file.read_text(), "two\n")
+            self.assertFalse((self.dir / "out.txt").exists())
+            chat.command("/undo")
+        self.assertFalse(file.exists())
+        self.assertIn("All done", out.getvalue())
+        self.assertIn("Edited sub/a.txt", out.getvalue())
+        self.assertEqual([m["role"] for m in seen[-1]["messages"]], ["system", "user", "assistant", "tool", "assistant", "tool", "tool"])
+
+    def test_agent_asks_before_commands(self):
+        chat = self.terminal()
+        asked = []
+        chat.question = lambda ask, still: asked.append(ask["what"]) or "no"
+        script[:] = [("", [("run_command", {"command": "echo x> made.txt"})]), ("ok", [])]
+        with contextlib.redirect_stdout(io.StringIO()):
+            chat.send("run")
+            self.assertEqual((asked, (self.dir / "work" / "made.txt").exists()), (["echo x> made.txt"], False))
+            chat.question = lambda ask, still: "yes"
+            script[:] = [("", [("run_command", {"command": "echo x> made.txt"})]), ("ok", [])]
+            chat.send("again")
+        self.assertTrue((self.dir / "work" / "made.txt").exists())
+
+    def test_agent_compacts_a_long_conversation(self):
+        chat = self.terminal()
+        chat.settings["context"] = 8000
+        chat.new_chat()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            for n in range(4):
+                script[:] = [("answer " * 900, [])]
+                chat.send(f"question {n} " + "word " * 900)
+        self.assertIn("compacted", out.getvalue())
+        text = json.dumps(seen[-1]["messages"])
+        self.assertTrue("SUMMARY" in text and "question 0" not in text and "question 3" in text)
+
+    def test_agent_prompt_is_short(self):
+        self.assertLess(ax.est_prompt({"messages": [{"role": "system", "content": ax.agent_prompt(str(self.dir), True)}], "tools": ax.TOOLS}), 2000)
+
+    def test_terminal_profiles(self):
+        chat = self.terminal()
+        chat.open_folder(str(self.dir))
         other = chat.profile_id({"budget": 50000, "hours": 8})
         chat.new_chat(other, "m/x")
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -295,22 +378,10 @@ class Program(Base):
         chat.set_model("m/x")
         self.assertEqual(self.call("state")[1]["budget"], 50000)
 
-    def test_terminal_chat(self):
-        chat = cli.Cli(cli.Program(f"http://127.0.0.1:{self.port}/?app={self.app.token}"))
-        chat.config(api_key="k", model="m/x")
-        chat.set_profile(100000, 24)
-        chat.new_chat()
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            chat.send("hi")
-            chat.send("more")
-        self.assertIn("four word text here", out.getvalue())
-        self.assertEqual([m["content"] for m in seen[-1]["messages"]][::2], ["hi", "more"])
-        saved = self.app.saved["chat"][chat.chat["id"]]
-        self.assertEqual((len(saved["messages"]), saved["title"], saved["profile"]), (4, "hi", "100000-24"))
-        with self.assertRaisesRegex(cli.Failure, "bad key"):
-            chat.new_chat()
+    def test_agent_shows_errors(self):
+        chat = self.terminal()
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(cli.Failure, "bad key"):
             chat.send("fail")
-        self.assertEqual(chat.chat["messages"], [])
 
 
 if __name__ == "__main__":

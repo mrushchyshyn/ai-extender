@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""AI Extender in the terminal: the same proxy and a chat, without a window.
+"""AI Extender CLI agent: works in your folder from the terminal and keeps to your monthly budget.
 
-Run:     python ai-extender-cli.py               the chat, with the proxy working beside it
-         python ai-extender-cli.py C:\\project   the same, with the files of this folder
+Run:     python ai-extender-cli.py               the agent, with the proxy for other apps working beside it
+         python ai-extender-cli.py C:\\project   the same, in this folder
          python ai-extender-cli.py --proxy       only the proxy, prints what it is doing
-         python ai-extender-cli.py -p "Hello"    prints one answer and exits; text can also be piped in
-Files:   keep ai_extender.py and index.html next to this file. The key, settings, chats and
-         monthly spending are shared with the program. If it is already open, this chat works through it.
+         python ai-extender-cli.py -p "Task"     does one task, prints the answer and exits; text can also be piped in.
+                                                 It only reads files then; --yes lets it change them and run commands
+Files:   keep ai_extender.py and index.html next to this file. The key, settings, chats and monthly spending are
+         shared with the program. If it is already open, the agent works through it.
 """
 import argparse
+import contextlib
 import getpass
 import http.client
 import json
 import os
-import queue
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -30,31 +32,31 @@ except ImportError:
 
 # The same models as on the page: text only, with a known price
 NOT_TEXT = re.compile(r"^(morph|relace|scaledown|openrouter)/|guard|moderation|embed|rerank|classif|reward|\bocr\b", re.I)
-# The same names for saved code as on the page
-EXT = {"python": "py", "py": "py", "javascript": "js", "js": "js", "typescript": "ts", "html": "html", "css": "css", "json": "json",
-       "bash": "sh", "sh": "sh", "shell": "sh", "powershell": "ps1", "bat": "bat", "batch": "bat", "cmd": "bat", "java": "java",
-       "c": "c", "cpp": "cpp", "c++": "cpp", "csharp": "cs", "cs": "cs", "go": "go", "rust": "rs", "ruby": "rb", "php": "php",
-       "sql": "sql", "yaml": "yaml", "yml": "yaml", "xml": "xml", "markdown": "md", "md": "md", "toml": "toml", "jsx": "jsx",
-       "tsx": "tsx"}
 BAR = 20   # characters in a bar
 HELP = """\
-/profiles        switch to another budget or add one
-/model [name]    choose a model, for example /model deepseek
-/budget 10       dollars per month
-/hours 8         working hours per day
-/new             start a new chat
-/chats           open a saved chat
-/save [name]     save code from the last answer to files
-/folder [path]   work in another folder
-/file [name]     add a file to the next message; or write @name in the message
-/usage           spending and working time of every budget
-/proxy           turn the proxy for other apps on or off
-/thinking        show or hide the model's reasoning
-/key             replace the OpenRouter key
-/setup           go through all the settings again
-/quit            exit
+/new                 start a new chat
+/chats               open a saved chat
+/folder [path]       work in another folder
+/undo                put back the files changed by the last answer
+/compact             shorten the conversation now; it also happens by itself when the context is full
+/web [on|off]        let the agent look things up on the web with curl, for free
+/allow [all|ask]     run commands without asking, or ask again
+/model [name]        choose a model, for example /model deepseek
+/effort [level]      how much the model thinks: none, low, high…
+/context [tokens]    how much of the conversation the model holds; max is all it can
+/steps [number]      how many steps one task may take
+/profiles            switch to another budget or add one
+/budget 10           dollars per month
+/hours 8             working hours per day
+/usage               spending and working time of every budget
+/thinking            show or hide the model's reasoning
+/instructions        show everything the agent is told
+/proxy               turn the proxy for other apps on or off
+/key                 replace the OpenRouter key
+/setup               go through all the settings again
+/quit                exit
 
-Ctrl+C stops an answer. End a line with \\ to continue the message on the next one."""
+Ctrl+C stops the agent. End a line with \\ to continue the message on the next one."""
 
 
 class Failure(Exception):
@@ -79,10 +81,23 @@ def prepare_screen():
 
 
 COLOR = False
+try:   # arrows, history and long lines in the message; Windows has its own
+    import readline
+except ImportError:
+    readline = None
 
 
 def paint(code, text):
     return f"\x1b[{code}m{text}\x1b[0m" if COLOR else text
+
+
+def prompt(code, text):
+    """A coloured prompt for input(). readline must know which characters take no place on the screen."""
+    if not readline or not COLOR:
+        return paint(code, text)
+    if "libedit" in (readline.__doc__ or ""):   # of macOS: not every version understands the marks
+        return text
+    return re.sub(r"(\x1b\[[\d;]*m)", "\x01\\1\x02", paint(code, text))
 
 
 def dim(text):
@@ -126,33 +141,8 @@ def usage_lines(p):
             for title, used, most, text in rows]
 
 
-def code_blocks(text):
-    """(language, code, suggested file name) of every finished code block of an answer."""
-    lines, out, i = text.split("\n"), [], 0
-    while i < len(lines):
-        fence = re.match(r"^(\s*)(`{3,}|~{3,})\s*([^\s`]*)", lines[i])
-        i += 1
-        if not fence:
-            continue
-        pad, body, before = len(fence[1]), [], " ".join(lines[max(0, i - 3):i - 1])
-        while i < len(lines) and not (lines[i].strip().startswith(fence[2]) and not lines[i].strip().strip("`~")):
-            body.append(lines[i][min(pad, len(lines[i]) - len(lines[i].lstrip())):])
-            i += 1
-        if i < len(lines) and body:
-            out.append((fence[3], "\n".join(body), guess_name(fence[3], body[0], before)))
-        i += 1
-    return out
-
-
-def guess_name(lang, first, before):
-    """A name the model gave in the text before the block or in its first line, otherwise main.ext"""
-    ext = EXT.get(lang.lower(), "txt")
-    quoted = re.findall(r"`[^`]+`", before)
-    for text in (first if re.match(r"\s*(#|//|--|<!--|/\*)", first) else "", quoted[-1] if quoted else ""):
-        name = re.search(r"\w[\w./-]*\.[a-zA-Z]\w{0,5}\b", text)
-        if name and name[0].endswith("." + ext):
-            return name[0]
-    return "index.html" if ext == "html" else "main." + ext
+def tokens(x):
+    return f"{x / 1e6:.3g}M" if x >= 999_500 else f"{x / 1000:.3g}k" if x >= 1000 else f"{x:.0f}"
 
 
 def speed(x):
@@ -170,11 +160,11 @@ def more_typed():
 
 
 def ask_message():
-    lines = [input(paint("1;34", "> "))]
+    lines = [input(prompt("1;34", "> "))]
     while sys.stdin.isatty() and (lines[-1].endswith("\\") or more_typed()):
         if lines[-1].endswith("\\"):
             lines[-1] = lines[-1][:-1]
-        lines.append(input(dim("… ")))
+        lines.append(input(prompt("2", "… ")))
     return "\n".join(lines).strip()
 
 
@@ -184,6 +174,31 @@ class Keys:
     POSIX = {"[A": "up", "[B": "down", "OA": "up", "OB": "down", "[5~": "pgup", "[6~": "pgdn", "[H": "home", "[F": "end",
              "OH": "home", "OF": "end", "[1~": "home", "[4~": "end"}
     PLAIN = {"\r": "enter", "\n": "enter", "\x1b": "esc", "\x08": "back", "\x7f": "back"}
+
+    @staticmethod
+    def forget():
+        """Drops what was typed before a question appeared, so that it can't become the answer."""
+        if os.name == "nt":
+            import msvcrt
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        else:
+            import termios
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+
+    @staticmethod
+    def ready(seconds):
+        """Waits this long for a key."""
+        if os.name != "nt":
+            import select
+            return bool(select.select([sys.stdin], [], [], seconds)[0])
+        import msvcrt
+        until = time.monotonic() + seconds
+        while not msvcrt.kbhit():
+            if time.monotonic() > until:
+                return False
+            time.sleep(0.02)
+        return True
 
     def __enter__(self):
         if os.name != "nt":
@@ -288,16 +303,17 @@ def searchable(rows):
 
 
 class Spinner:
-    """"Thinking" in the place of the future answer."""
+    """One changing line at the bottom that says what is going on."""
 
     def __init__(self):
         self.step, self.shown = 0, False
 
-    def turn(self):
+    def turn(self, text):
         if COLOR:
             self.step += 1
             self.shown = True
-            print("\r" + dim("|/-\\"[self.step % 4] + " Thinking"), end="", flush=True)
+            width = max(10, shutil.get_terminal_size()[0] - 4)
+            print("\r\x1b[K" + dim("|/-\\"[self.step % 4] + " " + clean(text).replace("\n", " ")[:width]), end="", flush=True)
 
     def clear(self):
         if self.shown:
@@ -310,18 +326,42 @@ class Spinner:
 class Program:
     """Calls to the running program: this one or the copy that was already open."""
 
-    def __init__(self, url):
+    def __init__(self, url, reopen=None):
+        self.reopen = reopen   # finds or starts another copy after this one was closed, and returns its address
+        self.connect(url)
+
+    def connect(self, url):
         parts = urlsplit(url)
         self.address, self.token = parts.netloc, parse_qs(parts.query)["app"][0]
 
     def post(self, path, data, timeout=None):
         conn = http.client.HTTPConnection(self.address, timeout=timeout)
         try:
-            conn.request("POST", path, json.dumps(data), {"X-App-Token": self.token, "Content-Type": "application/json"})
+            try:
+                conn.connect()
+            except OSError:
+                if not self.reopen:
+                    raise
+                self.connect(self.reopen())
+                conn = http.client.HTTPConnection(self.address, timeout=timeout)
+            conn.request("POST", path, json.dumps(data), {
+                "X-App-Token": self.token, "X-App-Client": str(os.getpid()), "Content-Type": "application/json"})
             return conn, conn.getresponse()
         except (OSError, http.client.HTTPException):
             conn.close()
             raise Failure("AI Extender was closed. Start it again.") from None
+
+    def stay(self):
+        """Takes the place of the program as soon as it closes, so that the proxy for other apps goes on."""
+        while True:
+            time.sleep(2)
+            try:
+                socket.create_connection(self.address.split(":"), 5).close()
+            except ConnectionRefusedError:
+                with contextlib.suppress(Exception):   # it will be tried again
+                    self.connect(self.reopen())
+            except OSError:
+                pass
 
     def call(self, name, **data):
         conn, resp = self.post("/app/" + name, data, 60)
@@ -335,61 +375,8 @@ class Program:
             raise Failure(out["error"]["message"])
         return out
 
-    def stream(self, body):
-        """Yields the pieces of an answer, and None while there is nothing new, so Ctrl+C always works."""
-        pieces, box, stopped = queue.Queue(), [], threading.Event()
 
-        def read():
-            try:
-                conn, resp = self.post("/v1/chat/completions", body)
-                box.append(conn)
-                if stopped.is_set():
-                    return
-                if resp.status != 200:
-                    raise Failure(json.loads(resp.read())["error"]["message"])
-                for line in resp:
-                    if not line.startswith(b"data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == b"[DONE]":
-                        return pieces.put(StopIteration())
-                    obj = json.loads(data)
-                    if "error" in obj:
-                        raise Failure((obj["error"] or {}).get("message") or "The model returned an error")
-                    pieces.put(obj)
-                raise Failure("The answer was cut off.")
-            except Failure as e:
-                pieces.put(e)
-            except Exception as e:  # network, broken JSON or an unexpected reply
-                pieces.put(Failure(f"The answer was cut off: {e}"))
-            finally:
-                if box:
-                    box[0].close()
-
-        threading.Thread(target=read, daemon=True).start()
-        try:
-            while True:
-                try:
-                    piece = pieces.get(timeout=0.1)
-                except queue.Empty:
-                    yield None
-                    continue
-                if isinstance(piece, StopIteration):
-                    return
-                if isinstance(piece, Exception):
-                    raise piece
-                yield piece
-        finally:  # the program notices the closed connection and stops the model
-            stopped.set()
-            sock = box[0].sock if box else None
-            if sock:
-                try:
-                    sock.shutdown(2)
-                except OSError:
-                    pass
-
-
-# ───────────────────────────── chat ─────────────────────────────
+# ───────────────────────────── agent ─────────────────────────────
 
 def suitable(m):
     a = m.get("architecture") or {}
@@ -401,13 +388,18 @@ def suitable(m):
             and (not points or "/api/v1/chat/completions" in points))
 
 
-def pick_models(models, budget, hours, words=""):
+def can_work(m):
+    """An agent needs a model that can use tools."""
+    return "tools" in (m.get("supported_parameters") or [])
+
+
+def pick_models(models, budget, hours, words="", agent=False):
     """(model, read_tps, write_tps) of every model that fits the search: the fastest first, free ones at the end."""
     out = []
     for m in models:
         speeds = ax.budget_speeds(m, budget, hours) or (0.0, 0.0)
         text = f"{m['id']} {m.get('name', '')}".lower()
-        if suitable(m) and all(w in text for w in words.lower().split()):
+        if suitable(m) and (can_work(m) or not agent) and all(w in text for w in words.lower().split()):
             out.append((m, *speeds))
     return sorted(out, key=lambda x: (is_free(x[0]), -(x[2] or 1e18), -(x[1] or 1e18), x[0]["id"]))
 
@@ -416,20 +408,21 @@ def is_free(m):
     return not any(ax.price(m, name) for name in ("prompt", "completion"))
 
 
-MODEL_HEADER = f"{'Model':50}{'Reading t/s':>13}{'Answer t/s':>12}"
+MODEL_HEADER = f"{'Model':50}{'Reading t/s':>13}{'Answer t/s':>12}{'Agent':>8}"
 
 
 def model_line(m, read, write):
-    return f"{clean(m.get('name') or m['id'])[:49]:50}{speed(read):>13}{speed(write):>12}"
+    return f"{clean(m.get('name') or m['id'])[:49]:50}{speed(read):>13}{speed(write):>12}{'yes' if can_work(m) else 'no':>8}"
 
 
 class Cli:
     def __init__(self, program, app=None):
         self.program, self.app, self.models, self.thinking = program, app, [], False
+        self.wanted = None                             # whether the user has chosen to use the agent
         self.state = program.call("state")
         self.chat = None
-        self.folder, self.chosen = Path.cwd(), False   # chosen: named by the user, so the chat remembers it
-        self.files = []                                # for the next message: (path, content)
+        self.folder, self.chosen = Path.cwd(), False   # chosen: named by the user
+        self.settings = {}                             # from the command line, for every new chat
 
     # ── settings ──
 
@@ -471,6 +464,10 @@ class Cli:
         return value
 
     def set_profile(self, budget, hours):
+        self.state = self.program.call("state")   # the window may have changed it
+        now = self.budget()
+        if (budget, hours) == (now["budget"], now["hours"]) == (self.state["budget"], self.state["hours"]):
+            return   # nothing changes, and speeds set by hand stay
         model = {"model": self.chat["model"]} if self.chat else {}
         self.config(budget_month=budget, hours_per_day=hours, auto_speed=True, **model)
         if self.chat:
@@ -514,7 +511,7 @@ class Cli:
         if not name or name == now:
             return
         if name == "new":
-            p = {"budget": self.ask_number("Dollars per month", 20, 0.01, 1e6), "hours": self.ask_number("Working hours per day", 8, 0.1, 24)}
+            p = {"budget": self.ask_number("Dollars per month, 0 for no limit", 20, 0, 1e6), "hours": self.ask_number("Working hours per day", 8, 0.1, 24)}
             name = self.profile_id(p)
         else:
             self.profile_id(known[name])
@@ -524,47 +521,82 @@ class Cli:
             print(dim(f"The proxy for other apps stays on {profile_name(self.state)}. Choosing a /model switches it to this profile."))
 
     def set_model(self, model):
+        self.state = self.program.call("state")   # the window may have changed it
         p = self.budget()   # the proxy for other apps switches to this model and budget too, as in the window
-        self.config(model=model, budget_month=p["budget"], hours_per_day=p["hours"], auto_speed=True)
+        if (model, p["budget"], p["hours"]) != (self.state["id"], self.state["budget"], self.state["hours"]):
+            self.config(model=model, budget_month=p["budget"], hours_per_day=p["hours"], auto_speed=True)
         if self.chat:
             self.chat["model"] = model
+            if self.chat["updated"]:
+                self.save_chat()
 
-    def choose_model(self, words=""):
+    def choose_model(self, words="", agent=True):
         if not self.models:
             self.load_models()
         p = self.budget()
-        model = words if any(m["id"] == words for m in self.models) else choose(
+        model = words if any(m["id"] == words and (can_work(m) or not agent) for m in self.models) else choose(
             f"Choose a model. Speeds are the maximum for {profile_name(p)}", MODEL_HEADER,
             lambda text: [(m["id"], model_line(m, read, write)) for m, read, write in
-                          pick_models(self.models, p["budget"], p["hours"], text)],
+                          pick_models(self.models, p["budget"], p["hours"], text, agent)],
             words, self.chat["model"] if self.chat else self.state["id"])
         if model:
             self.set_model(model)
 
+    def model(self):
+        if not self.models:
+            self.load_models()
+        return next((m for m in self.models if m["id"] == (self.chat["model"] if self.chat else self.state["id"])), {})
+
     def setup(self, again=False):
-        """All the settings, one by one: on the first start of this chat, or when something is missing."""
-        done = self.program.call("load")["ui"].get("cli")
-        if done and self.state["has_key"] and self.state["id"] and not again:
+        """All the settings, one by one: on the first start, or when something is missing."""
+        saved = self.program.call("load")["ui"].get("cli") or {}
+        self.wanted = saved.get("agent")
+        if not self.state["has_key"] or not self.state["id"] or again:   # someone who uses the window has it all already
+            print("Let's set everything up. Press Enter to keep the value in brackets.\n" if self.state["id"]
+                  else "Let's set everything up.\n")
+            self.ask_key()
+            first = not self.state["id"] and not self.state["budget"]
+            budget = self.ask_number("Dollars per month, 0 for no limit", 20 if first else self.state["budget"], 0, 1e6)
+            self.set_profile(budget, self.ask_number("Working hours per day", self.state["hours"], 0.1, 24))
+            if not self.state["running"]:
+                self.config(port=int(self.ask_number("Port of the proxy for other apps", self.state["port"], 1, 65535)))
+            self.choose_model(agent=bool(self.chat))
+            if not self.state["id"]:
+                raise Failure("A model is needed to start. Run this again and choose one.")
+            print(f"Model: {self.state['id']}\n")
+            if not self.chat:
+                self.wanted = None
+        elif self.wanted is not None:
             return
-        print("Let's set everything up. Press Enter to keep the value in brackets.\n" if self.state["id"]
-              else "Let's set everything up.\n")
-        self.ask_key()
-        budget = self.ask_number("Dollars per month", self.state["budget"] or 20, 0.01, 1e6)
-        self.set_profile(budget, self.ask_number("Working hours per day", self.state["hours"], 0.1, 24))
-        if not self.state["running"]:
-            self.config(port=int(self.ask_number("Port of the proxy for other apps", self.state["port"], 1, 65535)))
-        self.choose_model()
-        if not self.state["id"]:
-            raise Failure("A model is needed to start. Run this again and choose one.")
-        self.program.call("put", kind="ui", item={"id": "cli", "ready": True})
+        if self.wanted is None:
+            self.ask_agent()
+        self.program.call("put", kind="ui", item={"id": "cli", "ready": True, "agent": self.wanted})
         print()
+
+    def ask_agent(self):
+        print(paint("1", "Do you want to try the AI Extender CLI agent?"))
+        print(dim("It works in a folder you choose: reads and changes files, runs commands and checks the result, all on this\n"
+                  "budget. It asks before every command and deletion, and its changes to files can be undone.\n"
+                  "Without it, only the proxy for other apps will work here."))
+        self.wanted = self.yes("Try the agent?", True)
+
+    @staticmethod
+    def yes(question, usual):
+        while True:
+            text = input(f"{question} [{'Y/n' if usual else 'y/N'}]: ").strip().lower()
+            if text in ("", "y", "yes", "n", "no"):
+                return text[0] == "y" if text else usual
 
     # ── chats ──
 
     def new_chat(self, profile=None, model=None):
-        self.chat = {"id": str(uuid.uuid4()), "profile": profile or self.profile_id(self.state), "model": model or self.state["id"],
-                     "title": "New chat", "updated": 0, "messages": [], "settings": {}, "cost": 0,
-                     "folder": str(self.folder) if self.chosen else ""}
+        model = model or self.state["id"]
+        # The settings of the last chat with this model, as in the window
+        like = max((c for c in self.program.call("load")["chat"].values()
+                    if c["model"] == model and not c.get("once")), key=lambda c: c.get("updated", 0), default={})
+        self.chat = {"id": str(uuid.uuid4()), "profile": profile or self.profile_id(self.state), "model": model, "mode": "agent",
+                     "title": "New chat", "updated": 0, "messages": [], "settings": {**(like.get("settings") or {}), **self.settings},
+                     "cost": 0, "folder": str(self.folder)}
 
     def budget_of(self, chat):
         saved = self.program.call("load")["profile"].get(chat["profile"])
@@ -572,8 +604,18 @@ class Cli:
             "budget": self.state["budget"], "hours": self.state["hours"]}
 
     def save_chat(self):
-        self.chat["updated"] = int(time.time() * 1000)
-        self.program.call("put", kind="chat", item=self.chat)
+        """The settings only: the program itself keeps the conversation, and the window may have gone on with it."""
+        self.chat["updated"] = self.chat["updated"] or int(time.time() * 1000)
+        self.program.call("put", kind="chat", item={k: v for k, v in self.chat.items() if k != "messages"})
+
+    def set(self, name, value):
+        """A setting of this chat; None brings back the usual one."""
+        if value is None:
+            self.chat["settings"].pop(name, None)
+        else:
+            self.chat["settings"][name] = value
+        if self.chat["updated"]:
+            self.save_chat()
 
     def open_chat(self):
         saved = self.program.call("load")
@@ -587,13 +629,23 @@ class Cli:
         chosen = choose("Open a chat", f"{'Chat':37}{'Profile':28}Model", searchable(rows), current=self.chat["id"])
         if not chosen:
             return None
-        self.chat = saved["chat"][chosen]
+        self.chat = {**saved["chat"][chosen], "mode": "agent"}
         if self.chat.get("folder") and Path(self.chat["folder"]).is_dir():
             self.folder, self.chosen = Path(self.chat["folder"]), True
-        for m in self.chat["messages"][-6:]:
-            print("\n" + (paint("1;34", "> ") if m["role"] == "user" else "") + clean(m["content"]))
+        else:
+            self.chat["folder"] = str(self.folder)
+        for m in self.chat["messages"][-12:]:
+            if m["role"] == "user":
+                print("\n" + paint("1;34", "> ") + clean(m["content"]))
+            elif m["role"] == "tool":
+                self.show_step(m, short=True)
+            elif m.get("content"):
+                print("\n" + (clean(m["content"]) if m["role"] == "assistant" else dim(clean(m["content"])[:500])))
         print()
         self.show_model()
+        if self.chat["id"] in self.program.call("agent_live")["ids"]:
+            print(dim("The agent is still working in this chat."))
+            self.follow(self.program.call("agent_watch", id=self.chat["id"]))
 
     def show_model(self):
         p, chat = self.budget(), self.chat
@@ -605,7 +657,9 @@ class Cli:
             speeds = ax.budget_speeds(next((m for m in self.models if m["id"] == chat["model"]), None),
                                       p["budget"], p["hours"]) or (0, 0)
         print(f"{paint('1', chat['model'])}  {dim(f'{profile_name(p)}, reading up to {speed(speeds[0])} t/s, answer up to {speed(speeds[1])} t/s')}")
+        size, own = ax.context_length(self.model()), chat["settings"].get("context")
         print(dim(f"Folder: {self.folder}"))
+        print(dim(f"Context: {tokens(min(own or size, size))} tokens · web search: {'on' if chat['settings'].get('web') else 'off, /web turns it on'}"))
         self.show_bars()
 
     def show_bars(self, facts=()):
@@ -614,7 +668,13 @@ class Cli:
         print(dim(" · ".join([*facts, f"worked in total {hms(used['total'])}"])))
         print("\n".join(usage_lines(used)))
 
-    # ── files ──
+    # ── folder ──
+
+    def attach(self):
+        """Tells the program which folder the agent may use."""
+        name = uuid.uuid4().hex   # several terminals may do this at once
+        ax.write_json(ax.ATTACH_FILE.with_name(f"{ax.ATTACH_FILE.stem}_{name}.json"), {"folder": str(self.folder)})
+        self.program.call("attach", file=name)
 
     def open_folder(self, path):
         path = (self.folder / Path(path.strip().strip('"')).expanduser()).resolve()
@@ -623,157 +683,180 @@ class Cli:
         self.folder, self.chosen = path, True
         if self.chat:
             self.chat["folder"] = str(path)
-            if self.chat["messages"]:
+            if self.chat["updated"]:
                 self.save_chat()
-        if self.app and str(path) not in self.app.saved["folders"]:   # the window may show it too: the user has just named it
-            self.app.saved["folders"].append(str(path))
 
-    def add_file(self, path):
-        full = (self.folder / path).resolve()
-        if full == ax.CONFIG_FILE.resolve():
-            raise Failure("This file holds your key, so it can't be sent.")
-        try:
-            content = ax.read_file(self.folder, path)
-        except (ax.ApiError, OSError) as e:
-            raise Failure(f"{path}: {e if isinstance(e, ax.ApiError) else 'the file could not be read.'}") from None
-        path = full.relative_to(self.folder.resolve()).as_posix()
-        self.files = [f for f in self.files if f[0] != path] + [(path, content)]
-        print(dim(f"Added {path}"))
-
-    def choose_file(self):
-        try:
-            files, more = ax.list_files(self.folder)
-        except ax.ApiError as e:
-            raise Failure(str(e)) from None
-        rows = [(f["path"], f["path"]) for f in files if not f["dir"]]
-        path = choose(f"Add a file to the next message{' (only the first files are shown)' if more else ''}", str(self.folder), searchable(rows))
-        if path:
-            self.add_file(path)
-
-    def with_files(self, text):
-        """The message with the files that were added or named in it as @file."""
-        for name in re.findall(r'(?<!\S)@("[^"]+"|\S+)', text):
-            asked = name.strip('"')
-            name = next((n for n in (asked, asked.rstrip(".,;:!?)")) if n and (self.folder / n).is_file()), None)
-            if name:
-                self.add_file(name)
-            elif "." in asked:
-                print(dim(f"There is no file {asked} in the folder, so nothing was added for it."))
-        parts = []
-        for path, content in self.files:
-            fence = "`" * max(3, 1 + max(map(len, re.findall("`+", content)), default=0))
-            parts.append(f"File `{path}`:\n{fence}{path.rsplit('.')[-1]}\n{content.rstrip()}\n{fence}")
-        self.files = []
-        return "\n\n".join([*parts, text])
-
-    def save_code(self, name=""):
-        """Asks for a file name for every code block of the last answer that has code."""
-        blocks = next(filter(None, (code_blocks(m["content"]) for m in reversed(self.chat["messages"]) if m["role"] == "assistant")), None)
-        if not blocks:
-            raise Failure("There is no code in this chat yet.")
-        if name and len(blocks) == 1:
-            return self.write(name, blocks[0][1])
-        print(dim(f"Folder: {self.folder}. Enter saves under the name in brackets, - skips."))
-        for i, (lang, code, guess) in enumerate(blocks, 1):
-            count = code.count("\n") + 1
-            first = next((line.strip() for line in code.split("\n") if line.strip()), "")
-            print(f"{i} of {len(blocks)}: {clean(lang) or 'text'}, {count} line{'s' if count > 1 else ''}  {dim(clean(first)[:50])}")
-            while True:
-                name = input(f"File name [{guess}]: ").strip() or guess
-                if name == "-":
-                    break
-                try:
-                    self.write(name, code)
-                    break
-                except Failure as e:
-                    print(e)
-
-    def write(self, name, code):
-        for overwrite in (False, True):
+    def check_folder(self):
+        """The agent changes files, so it doesn't start in a place where that could do harm without asking."""
+        self.folder = self.folder.resolve()
+        home = Path.home().resolve()
+        why = ("your home folder" if self.folder == home else "a folder with everything on the disk" if self.folder in home.parents or self.folder.parent == self.folder
+               else "the folder of AI Extender itself" if self.folder == ax.HERE else "")
+        if self.chosen or not why:
+            return
+        usual = self.folder / "agent-work" if self.folder in (home, ax.HERE) else home / "agent-work"
+        print(f"You are in {why}. The agent changes files, so it is better to give it a folder of a project.")
+        while True:
+            text = input(f"Folder to work in [{usual}]: ").strip()
             try:
-                path = ax.save_file(self.folder, name, code + "\n", overwrite)
-                return print(f"Saved {self.folder / path}")
-            except ax.ApiError as e:
-                if e.status != 409:
-                    raise Failure(str(e)) from None
-                if input(f"{name} already exists. Replace it? [y/N]: ").strip().lower() not in ("y", "yes"):
-                    return print("Not saved.")
-            except OSError as e:
-                raise Failure(f"The file wasn't saved: {e.strerror or e}") from None
+                if not text:
+                    usual.mkdir(exist_ok=True)
+                return self.open_folder(text or str(usual))
+            except (Failure, OSError) as e:
+                print(e)
 
-    def send(self, text, out=None):
-        """Sends a message and prints the answer as it comes. out: print only the answer there."""
-        title = re.sub(r"\s+", " ", text)[:60]
-        files = self.files
-        if not out:
-            text = self.with_files(text)
-        chat, budget = self.chat, self.budget_of(self.chat)
-        question, msg = {"role": "user", "content": text}, {"role": "assistant", "content": "", "reasoning": ""}
-        if not chat["messages"]:
-            chat["title"] = title
-        body = {"model": chat["model"], "stream": True, "profile": budget,
-                "messages": [{"role": m["role"], "content": m["content"]} for m in chat["messages"] + [question]]}
-        body.update({k: chat["settings"][k] for k in ("temperature", "max_tokens") if chat["settings"].get(k) is not None})
-        started, spinner = time.monotonic(), Spinner()
-        first = last = None
-        tokens, usage, error, stopped = 0.0, {}, None, False
-        stream = self.program.stream(body)
+    # ── the agent's work ──
+
+    def send(self, text, access="ask", out=None):
+        """Gives the agent a task and shows its work. out: only the final answer goes there, the steps go to stderr."""
+        self.attach()
+        self.save_chat()
         try:
-            for obj in stream:
-                if obj is None:
-                    if not msg["content"] and not out and not (self.thinking and msg["reasoning"]):
-                        spinner.turn()
-                    continue
-                usage = obj.get("usage") or usage
-                delta = ((obj.get("choices") or [{}])[0].get("delta")) or {}
-                thought, piece = delta.get("reasoning") or "", delta.get("content") or ""
-                if thought or piece:
-                    last = time.monotonic()
-                    first = first or last
-                    tokens += obj.get("shown_tokens") or 0
-                if thought:
-                    msg["reasoning"] += thought
-                    if self.thinking and not out:
-                        spinner.clear()
-                        print(dim(clean(thought)), end="", flush=True)
-                if piece:
-                    if not msg["content"]:
-                        spinner.clear()
-                        if msg["reasoning"]:
-                            msg["thought"] = max(1, round(time.monotonic() - started))
-                            if not out:
-                                print(("\n" if self.thinking else "") + dim(f"Thought for {msg['thought']} s"))
-                    msg["content"] += piece
-                    print(clean(piece), end="", flush=True, file=out)
-        except KeyboardInterrupt:
-            stopped = True
+            state = self.program.call("agent_start", id=self.chat["id"], text=text, access=access)
         except Failure as e:
-            error = e
-        finally:
-            stream.close()
+            raise Failure("The program that is open is older than this file. Close it and start this again.") if str(e) == "Unknown call" else e
+        return self.follow(state, out)
+
+    def follow(self, state, out=None):
+        """Shows what the agent does until it finishes. Returns False if it was stopped or failed."""
+        name, chat, seq, run = self.chat["id"], state["chat"], state["seq"], state["run"]
+        messages, spinner = chat["messages"], Spinner()
+        cost, started, stopping = chat.get("cost") or 0, time.monotonic(), False
+        writing = ""            # what is being printed now: content, reasoning or nothing
+        show = lambda *a, **k: print(*a, **k, flush=True, file=sys.stderr if out else None)
+
+        def line():             # ends the text that is being printed
+            nonlocal writing
             spinner.clear()
-        if msg["content"] or (msg["reasoning"] and self.thinking):
-            print(file=out)
-        if msg["content"] or msg["reasoning"]:
-            if first and last > first:
-                msg["tps"] = tokens / (last - first)
-            chat["messages"] += [question, msg]
-            chat["cost"] += usage.get("cost") or 0
-            self.save_chat()
+            if writing:
+                show()
+            writing = ""
+
+        while True:
+            try:
+                if state["ask"] and not stopping:
+                    line()
+                    number = state["ask"]["id"]
+                    answer = self.question(state["ask"], lambda: number == (self.program.call(
+                        "agent_watch", id=name, since=seq, run=run)["ask"] or {}).get("id"))
+                    if answer:
+                        self.program.call("agent_answer", id=name, ask=number, answer=answer)
+                state = self.program.call("agent_watch", id=name, since=seq, run=run)
+                if "chat" in state:   # too much has happened since the last look
+                    chat, messages, seq, run = state["chat"], state["chat"]["messages"], state["seq"], state["run"]
+                for event in state.get("events", ()):
+                    seq += 1
+                    kind = event["t"]
+                    if kind == "add":
+                        messages.append(event["msg"])
+                        if event["msg"]["role"] == "tool":
+                            line()
+                            self.show_step(event["msg"], show=show)
+                        elif event["msg"]["role"] in ("note", "compact"):
+                            line()
+                            if event["msg"]["content"]:
+                                show(dim(clean(event["msg"]["content"])))
+                    elif kind == "drop":
+                        line()
+                        del messages[event["i"]]
+                    elif kind == "set":
+                        messages[event["i"]].update(event["set"])
+                        if messages[event["i"]]["role"] == "compact" and "messages" in event["set"]:
+                            line()
+                            show(dim(f"The conversation was compacted: {event['set']['messages']} earlier messages are now a summary."))
+                    elif kind == "chat":
+                        chat.update(event["set"])
+                    elif kind == "text":
+                        msg, key = messages[event["i"]], event["key"]
+                        msg[key] = msg.get(key, "") + event["text"]
+                        if msg["role"] != "assistant" or out or key == "reasoning" and not self.thinking:
+                            continue
+                        if writing != key:
+                            line()
+                            show()
+                            event["text"] = event["text"].lstrip()
+                        writing = key
+                        show(dim(clean(event["text"])) if key == "reasoning" else clean(event["text"]), end="")
+                if not state["live"]:
+                    break
+                if state["status"] and not writing or state["status"] not in ("Answering", "Thinking"):
+                    if writing and state["status"]:
+                        line()
+                    pace = f" · {state['pace']}" if state.get("pace") else ""
+                    spinner.turn(f"{state['status'] or 'Working'}{pace} · {hms(time.monotonic() - started)} · Ctrl+C stops")
+            except KeyboardInterrupt:
+                if stopping:
+                    raise
+                stopping = True
+                line()
+                show(dim("Stopping…"))
+                self.program.call("agent_stop", id=name)
+        line()
+        self.chat = self.program.call("agent_watch", id=name)["chat"]
+        last = next((m for m in reversed(self.chat["messages"]) if m["role"] == "assistant"), {})
+        if out:
+            if not state["error"] and not stopping:
+                print(clean(last.get("content", "")).strip(), file=out, flush=True)
         else:
-            self.files = files   # nothing was answered, so they are still for the next message
-        if not out and not error:
-            facts = ["Stopped"] if stopped else [f"{msg['tps']:.3g} t/s"] if msg.get("tps") else []
-            if usage.get("cost") is not None:
-                facts.append(money(usage["cost"]))
-            self.show_bars(facts)
-            names = [name for _, _, name in code_blocks(msg["content"])]
-            if names:
-                print(dim(f"Code: {', '.join(names)}. /save writes it to files."))
+            facts = ["Stopped"] if stopping else [f"{last['tps']:.3g} t/s"] if last.get("tps") else []
+            facts.append(f"this task {money((self.chat.get('cost') or 0) - cost)}")
+            if self.chat.get("context"):
+                facts.append(f"context {tokens(self.chat['context']['used'])} of {tokens(self.chat['context']['limit'])}")
             print()
-        if error:
-            raise error
-        return not stopped
+            self.show_bars(facts)
+            if self.chat.get("changed"):
+                names = self.chat["changed"]
+                print(dim(f"Changed: {', '.join(names[:6])}{f' and {len(names) - 6} more' if len(names) > 6 else ''}. /undo puts everything back."))
+            print()
+        if state["error"]:
+            raise Failure(state["error"])
+        return not stopping
+
+    @staticmethod
+    def show_step(msg, short=False, show=print):
+        """One action of the agent: what was done, and the important part of the result."""
+        show((paint("32", "+ ") if msg.get("ok") else paint("31", "x ")) + clean(msg.get("title") or msg["name"]).replace("\n", " "))
+        lines = [x for x in clean(msg.get("detail") or "").split("\n") if x.strip()]
+        if short or not lines or msg["name"] not in ("write_file", "edit_file", "run_command"):
+            return
+        width = max(20, shutil.get_terminal_size()[0] - 5)
+        if msg["name"] == "run_command":
+            some = lines[-6:]
+            more = len(lines) - len(some)
+        else:
+            lines = [x for x in lines if not x.startswith("@@")]
+            some = lines[:10]
+            more = len(lines) - len(some)
+        if more and msg["name"] == "run_command":
+            show(dim(f"    … {ax.count_of(more, 'line')} above"))
+        for x in some:
+            show("    " + (paint("32", x[:width]) if x[0] == "+" and msg["name"] != "run_command" else
+                           paint("31", x[:width]) if x[0] == "-" and msg["name"] != "run_command" else dim(x[:width])))
+        if more and msg["name"] != "run_command":
+            show(dim(f"    … {ax.count_of(more, 'line')} more"))
+
+    def question(self, ask, still=lambda: True):
+        """Asks before a command or a deletion. Returns yes, always or no; None if it was answered in the window."""
+        kind = ask["kind"]
+        print(paint("1;33", {"command": "Run this command?", "delete": "Delete this?", "web": "Open this address with curl?"}[kind]))
+        print("    " + clean(ask["what"]).replace("\n", "\n    "))
+        always = {"command": "every command", "delete": "every deletion", "web": "every web page"}[kind]
+        choices = f"y - yes, a - allow {always} in this chat, n - no: "
+        if not COLOR:
+            answer = input(choices).strip().lower()[:1]
+            return {"y": "yes", "a": "always"}.get(answer, "no")
+        print(choices, end="", flush=True)
+        Keys.forget()
+        with Keys() as keys:
+            while True:
+                if not keys.ready(1):
+                    if still():
+                        continue
+                    return print("answered in another window")
+                answer = {"y": "yes", "a": "always", "n": "no", "esc": "no"}.get(keys.read().lower())
+                if answer:
+                    print(answer)
+                    return answer
 
     # ── commands ──
 
@@ -799,8 +882,66 @@ class Cli:
         if name == "model":
             self.choose_model(rest)
             self.show_model()
+        elif name == "web":
+            on = {"on": True, "off": False}.get(rest.lower(), not self.chat["settings"].get("web"))
+            self.set("web", on)
+            print("Web search is on: the agent may look things up with curl. It costs nothing but the tokens of what it reads."
+                  if on else "Web search is off.")
+        elif name == "context":
+            size = ax.context_length(self.model())
+            if rest.lower() == "max":
+                self.set("context", None)
+            elif rest:
+                value = float(rest.lower().replace("k", "")) * 1000 if re.fullmatch(r"[\d.]+k", rest.lower()) else self.number(rest, 8000, 1e9)
+                self.set("context", int(min(size, max(8000, value))))
+            now = min(self.chat["settings"].get("context") or size, size)
+            print(f"Context: {tokens(now)} of {tokens(size)} tokens. When it is full, the older part becomes a summary.")
+            print(dim("Every step rereads the conversation, so a smaller number makes long work faster. /context max brings all of it back."))
+        elif name == "steps":
+            if rest:
+                self.set("steps", int(self.number(rest, 1, 10000)))
+            print(f"The agent stops after {self.chat['settings'].get('steps') or ax.STEPS} steps of one task.")
+        elif name == "effort":
+            levels = ((self.model().get("reasoning") or {}).get("supported_efforts")) or []
+            if not levels:
+                raise Failure("This model has no levels of thinking.")
+            level = rest.lower() or choose("How much should the model think?", "Less thinking is faster and cheaper",
+                                           searchable([(x, x) for x in ["default", *levels]]))
+            if not level:
+                return True
+            if level not in ("default", *levels):
+                raise Failure(f"Choose one of: default, {', '.join(levels)}.")
+            self.set("think", None if level == "default" else level != "none")
+            self.set("effort", None if level in ("default", "none") else level)
+            print(f"Thinking: {level}.")
+        elif name == "allow":
+            every = {"all": True, "ask": False}.get(rest.lower())
+            if every is None:
+                raise Failure("Write /allow all to let the agent run commands and delete files in this chat without asking, or /allow ask.")
+            self.program.call("agent_allow", id=self.chat["id"], all=every)
+            print("The agent won't ask in this chat until AI Extender is closed." if every else "The agent will ask before commands and deletions.")
+        elif name == "compact":
+            if not self.chat["updated"]:
+                raise Failure("The conversation is empty.")
+            self.save_chat()
+            self.follow(self.program.call("agent_start", id=self.chat["id"], compact=True))
+        elif name == "undo":
+            result = self.program.call("agent_undo", id=self.chat["id"])
+            self.chat = result["chat"]
+            if result["done"]:
+                print(f"Put back: {', '.join(result['done'])}")
+            if result["left"]:
+                print(f"Changed by someone else since then, so left as they are: {', '.join(result['left'])}")
+            if result["busy"]:
+                print(f"Open in another program: {', '.join(result['busy'])}. Close it and use /undo again.")
+        elif name == "instructions":
+            info = self.program.call("agent_info", folder=str(self.folder), web=bool(self.chat["settings"].get("web")))
+            print(info["prompt"] + "\n\n" + paint("1", "Tools"))
+            for t in info["tools"]:
+                fn = t["function"]
+                print(f"{fn['name']}({', '.join(fn['parameters']['properties'])})  {dim(fn['description'])}")
         elif name in ("budget", "hours"):
-            limits = (0.01, 1e6) if name == "budget" else (0.1, 24)
+            limits = (0, 1e6) if name == "budget" else (0.1, 24)
             value = self.number(rest, *limits)
             p = self.budget()
             self.set_profile(*((value, p["hours"]) if name == "budget" else (p["budget"], value)))
@@ -813,10 +954,6 @@ class Cli:
             if path:
                 self.open_folder(path)
             print(f"Folder: {self.folder}")
-        elif name == "file":
-            self.add_file(rest.strip('"')) if rest else self.choose_file()
-        elif name == "save":
-            self.save_code(rest.strip('"'))
         elif name == "new":
             self.new_chat(self.chat["profile"], self.chat["model"])
             self.show_model()
@@ -840,9 +977,15 @@ class Cli:
         return True
 
     def talk(self):
+        self.check_folder()
         self.new_chat()
+        if not can_work(self.model()):
+            print("The agent needs a model that can use tools, and this one can't. Choose another.")
+            self.choose_model()
+            if not can_work(self.model()):
+                raise Failure("The agent needs a model that can use tools. Start this again and choose one, or use --proxy.")
         self.show_model()
-        print(dim("Write a message, or /help for the commands.") + "\n")
+        print(dim("Write a task, or /help for the commands.") + "\n")
         while True:
             try:
                 line = ask_message()
@@ -864,13 +1007,66 @@ class Cli:
 
 # ───────────────────────────── start ─────────────────────────────
 
+def piped_text(patient):
+    """The text piped into the program. It may come late, or never if whoever has started this keeps the pipe open."""
+    parts, begun, over = [], threading.Event(), threading.Event()
+
+    def read():
+        with contextlib.suppress(OSError):
+            while piece := os.read(sys.stdin.fileno(), 65536):
+                parts.append(piece)
+                begun.set()
+        begun.set()
+        over.set()
+
+    if not patient:
+        print("Reading the task from the standard input…", file=sys.stderr, flush=True)
+    threading.Thread(target=read, daemon=True).start()
+    if patient and not begun.wait(3):
+        print("Waiting for the standard input. If there is none, close it or add < /dev/null (< NUL in cmd).", file=sys.stderr, flush=True)
+    while not over.wait(0.2):   # in steps, so that Ctrl+C works on Windows
+        pass
+    return b"".join(parts).decode("utf-8-sig", "replace").replace("\r\n", "\n").strip()
+
+
+def close(app):
+    """Another terminal or a window may work through this copy; closing it would cut their work off."""
+    def used():
+        if app.quit.is_set():
+            return None
+        if any(run.live and not run.stopped.is_set() for run in list(app.runs.values())):
+            return "Another terminal or window is still working through this one."
+        if time.monotonic() < app.page_until:
+            return "The AI Extender window is open and works through this terminal. Close the window first."
+        # Someone has just called: maybe about to start a task or to fetch the end of one
+        return "" if app.others_seen and time.monotonic() - app.others_seen < 2 else None
+
+    told = ""
+    try:
+        while True:
+            while (why := used()) is not None:
+                if why and why != told:
+                    print(dim(f"{why} Ctrl+C closes everything now."), file=sys.stderr, flush=True)
+                    told = why
+                time.sleep(0.2)
+            with ax.only_one():   # whoever starts now waits, finds nothing open and opens its own
+                if used() is None:
+                    return app.close()
+    except KeyboardInterrupt:
+        app.close()
+
+
 def main():
     global COLOR
-    parser = argparse.ArgumentParser(description="AI Extender in the terminal: a proxy and a chat that keep to your budget.")
-    parser.add_argument("folder", nargs="?", help="folder to work in; the current one if omitted")
-    parser.add_argument("-p", "--prompt", metavar="TEXT", help="print one answer and exit")
-    parser.add_argument("--proxy", action="store_true", help="only the proxy, without a chat")
-    parser.add_argument("--no-proxy", action="store_true", help="only the chat, without the proxy for other apps")
+    parser = argparse.ArgumentParser(description="AI Extender CLI agent: works in your folder and keeps to your monthly budget.")
+    parser.add_argument("folder", nargs="?", help="folder where the agent works; the current one if omitted")
+    parser.add_argument("-p", "--prompt", metavar="TEXT", help="do one task, print the answer and exit")
+    parser.add_argument("--proxy", action="store_true", help="only the proxy for other apps, without the agent")
+    parser.add_argument("--no-proxy", action="store_true", help="only the agent, without the proxy for other apps")
+    parser.add_argument("--agent", action="store_true", help="start the agent even if you chose only the proxy during the setup")
+    parser.add_argument("--yes", action="store_true", help="with -p: change files, run commands and delete without asking")
+    parser.add_argument("--web", action="store_true", help="let the agent look things up on the web with curl")
+    parser.add_argument("--context", metavar="TOKENS", help="context size; the maximum of the model if omitted")
     parser.add_argument("--model", help="model id, for example deepseek/deepseek-chat")
     parser.add_argument("--budget", help="dollars per month")
     parser.add_argument("--hours", help="working hours per day")
@@ -878,21 +1074,41 @@ def main():
     parser.add_argument("--version", action="version", version=ax.VERSION)
     args = parser.parse_args()
     COLOR = prepare_screen()
-    piped = "" if sys.stdin.isatty() or args.proxy else sys.stdin.read().strip()
+    piped = "" if sys.stdin.isatty() or args.proxy else piped_text(args.prompt is not None)
     once = "\n\n".join(filter(None, (args.prompt, piped)))
     if args.prompt is not None and not once:
         raise Failure("The prompt is empty.")
     ready = sys.stdin.isatty() and not once   # someone can answer questions
 
-    app, url = None, ax.running_copy()
-    if not url:
-        app = ax.App(window=False)
-        if args.proxy:
-            keep = app.engine.log
-            app.engine.log = lambda text: (keep(text), print(time.strftime("%H:%M:%S  ") + str(text), flush=True))
-        url = app.open()
+    app = cli = None
+
+    def connect():
+        """The address of the program that is already open. If there is none, this process becomes it."""
+        nonlocal app
+        with ax.only_one():
+            url = ax.running_copy()
+            if not url:
+                app = ax.App(window=False)
+                app.once = bool(once)
+                if args.proxy:
+                    keep = app.engine.log
+                    app.engine.log = lambda text: (keep(text), print(time.strftime("%H:%M:%S  ") + str(text), flush=True))
+                url = app.open()
+        return url
+
+    def reopen():
+        url = connect()
+        if app and cli and cli.state["running"]:
+            with contextlib.suppress(ax.ApiError):   # it kept the proxy running for other apps too
+                app.do_proxy_start({})
+        return url
+
     try:
-        cli = Cli(Program(url), app)
+        cli = Cli(Program(connect(), reopen), app)
+        if args.web:
+            cli.settings["web"] = True
+        if args.context:
+            cli.settings["context"] = int(cli.number(args.context, 8000, 1e9))
         if args.folder:
             cli.open_folder(args.folder)
         if args.port:
@@ -914,16 +1130,23 @@ def main():
             raise Failure("Choose a model and enter a key first: run ai-extender-cli.py in a terminal without arguments.")
 
         if once:
+            cli.folder = cli.folder.resolve()
             cli.new_chat()
-            return 0 if cli.send(once, out=sys.stdout) else 130
-        if args.proxy:
+            cli.chat["settings"]["web"] = args.web   # nobody watches, so it isn't taken from the last chat
+            cli.chat["once"] = True                  # and the next chats don't take it from this one
+            return 0 if cli.send(once, "all" if args.yes else "read", sys.stdout) else 130
+        if not app:
+            threading.Thread(target=cli.program.stay, daemon=True).start()
+        if args.proxy or cli.wanted is False and not args.agent:
             cli.proxy(True)
-            if not app:
+            if not args.proxy:
+                print(dim("The agent is off. To start it: python ai-extender-cli.py --agent"))
+            if not app and not cli.state["once"]:
                 print("It works in the program that is already open.")
                 return 0
             print("Press Ctrl+C to stop.", flush=True)
-            while not app.quit.wait(1):
-                pass
+            while not (app and app.quit.is_set()):   # app appears later if this one has to take over
+                time.sleep(0.5)
             return 0
         if not args.no_proxy and not cli.state["running"]:
             try:
@@ -934,7 +1157,7 @@ def main():
         return 0
     finally:
         if app:
-            app.close()
+            close(app)
 
 
 if __name__ == "__main__":

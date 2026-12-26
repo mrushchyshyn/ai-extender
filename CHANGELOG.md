@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0
+
+- **Agent.** The program and the terminal can now do whole tasks: read, write, move and delete files in your folder, run commands and tests, and fix what fails. Changes to files can be undone; commands and deletions ask first.
+- The window has two modes, Chat and Agent. The files panel, the terminal and saving code to files are now only in Agent; Chat is only a conversation. In the terminal, the AI Extender CLI agent replaces the old chat, and the setup asks whether you want to try it.
+- Everything the agent is told can be read in the settings or with `/instructions`.
+- Optional web search for the agent. It uses `curl` on your computer and costs nothing extra.
+- A long conversation is shortened by itself when the context is full. The context is the maximum of the model unless you set a smaller one.
+- **No more pauses.** The budget is now kept only by the reading and answer speeds. If a request costs more than planned, the next answers come a little slower instead of waiting.
+- Requests go to the cheapest provider of the model and, if it can't take them, to the next cheapest one. Both speeds follow the real prices of the provider.
+- A large piece of code or reasoning appears gradually instead of all at once.
+
 ## 1.1.0
 
 - The chat draws LaTeX formulas, ~~struck-out text~~ and checkboxes, and follows column alignment in tables.

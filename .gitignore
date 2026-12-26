@@ -1,6 +1,7 @@
 # Created by the program: your key, chats and usage. Never commit these
 ai_extender_*.json
 ai_extender_*.json.tmp
+ai_extender_copies/
 
 __pycache__/
 /build/

@@ -30,7 +30,7 @@ If you want instant replies, or only send a few messages a day, a plain spending
 
 **In the browser.** Open the [web page](https://mrushchyshyn.github.io/ai-extender/), set your budget and hours, pick a model and open the chat.
 
-**As a program.** It adds the proxy for other apps, a files panel and a terminal.
+**As a program.** It adds the [agent](#the-agent) with a files panel and a terminal, and the proxy for other apps.
 
 | System | Download |
 | --- | --- |
@@ -43,28 +43,48 @@ If you want instant replies, or only send a few messages a day, a plain spending
 The programs aren't signed, so Windows SmartScreen or macOS Gatekeeper will warn you the first time.
 Put the program in a folder of its own: it keeps its data next to itself.
 
+## The agent
+
+In the program, switch from **Chat** to **Agent** and attach a folder. The agent does the task itself: it looks through
+the files, writes and changes them, runs commands and tests, and fixes what fails. It works with any model that can use tools.
+
+![The agent in the program](docs/agent.png)
+
+- **It works in the folder you attach.** Its file tools can't leave it. Commands can, so each one asks first, unless you allow them all in the chat.
+- **Changes to files can be undone.** Undo puts back what the agent changed, moved or deleted itself, but not what a command did. Deleting asks first.
+- **Web search is optional** and off at first. The agent opens pages with `curl` on your computer, so it costs nothing extra. Some search sites block it, so results are weaker than Google's.
+- **Long conversations are shortened by themselves** when the context is full. The context is the maximum of the model unless you set a smaller one.
+
+Every step rereads the whole conversation, so long tasks are slow on a small budget. A smaller context makes them faster.
+
 ## In the terminal
 
-`ai-extender-cli.py` is the same proxy and chat without a window. It comes in AI-Extender-Python.zip and
+`ai-extender-cli.py` is the same agent and proxy without a window. It comes in AI-Extender-Python.zip and
 shares the key, settings, chats and spending with the program in the same folder.
 
 ```
-python ai-extender-cli.py                 # chat, with the proxy working beside it
-python ai-extender-cli.py C:\project     # the same, with the files of this folder
-python ai-extender-cli.py --proxy         # only the proxy, for a server for example
-python ai-extender-cli.py -p "Question"   # one answer, for scripts; text can also be piped in
+python ai-extender-cli.py                # the agent in the current folder, with the proxy working beside it
+python ai-extender-cli.py C:\project     # the same, in this folder
+python ai-extender-cli.py --proxy        # only the proxy, for a server for example
+python ai-extender-cli.py -p "Task"      # one task, for scripts; text can also be piped in
 ```
 
-The first start goes through all the settings: key, budget, hours, port and model. The model is chosen from the full list
-with speeds; type a part of the name to search. `/setup` and `/model` open them again, `/help` lists the commands.
-`--model`, `--budget`, `--hours` and `--port` change the saved settings.
+With `-p` the agent only reads files. `--yes` lets it change them and run commands without asking, `--web` lets it search the web.
+
+The first start goes through all the settings: key, budget, hours, port and model, then asks whether you want to try the agent
+or only need the proxy. The model is chosen from the full list with speeds; type a part of the name to search.
 
 Every answer ends with the same bars as in the window: spent this month, worked today and worked this month.
 
-- `/profiles` switches to another budget or adds one. Each has its own chats, limits and bars
-- `/folder path` changes the folder, which is the current one at the start
-- `/file` adds a file from the folder to the next message, or write `@name` in the message
-- `/save` writes the code of the last answer to files. It suggests names and asks before replacing a file
+| Command | |
+| --- | --- |
+| `/undo` | put back the files changed by the last answer |
+| `/web on` | let the agent look things up on the web |
+| `/allow all` | run commands without asking |
+| `/context 32000` | use a smaller context |
+| `/model`, `/profiles` | switch to another model or budget |
+| `/instructions` | show everything the agent is told |
+| `/help` | list all the commands |
 
 ## Use it in Claude Code, Codex and OpenCode
 
@@ -114,7 +134,14 @@ $0.03 per million output tokens, that is an answer speed of 373 tokens per secon
 
 1. The prompt goes to the model at once, while the program waits as long as reading should take.
 2. The answer is shown no faster than the allowed speed.
-3. Once the real cost is known, the rest of the answer is paced by it. Anything left over delays the next request.
+3. Once the real cost is known, the rest of the answer is paced by it. If something is left over, the next answers come a little slower.
+
+The budget is kept only by these two speeds: the program never pauses to save money.
+Requests of one budget are served one after another.
+
+Requests go to the cheapest provider of the model. If it can't take a request, the next cheapest one gets it. The order depends on
+the size of the prompt, because some providers are cheap to write and dear to read. A dearer provider makes both speeds lower and a cheaper one
+makes them higher. The cheapest provider may run a compressed version of the model, or an open model in a slower half-price tier.
 
 When a profile's budget for the month is used up, its requests are refused until the next month.
 Each budget has its own limit, so two $10 profiles can spend $20 together. The last request before the limit may go slightly over it.
@@ -123,14 +150,15 @@ For a hard cap, also set a limit on the key at OpenRouter.
 ## Your key and your data
 
 - Messages and the key go only to OpenRouter, which passes messages on to the model's provider. The project has no servers.
-- No hidden instructions are added to your messages.
+- No hidden instructions are added to your messages. The agent does need instructions, about 1,500 tokens with its tools; you can read them all in the settings or with `/instructions`.
 - On the web page, the key and chats are kept in your browser's localStorage. In the program, they are in `ai_extender_*.json` files next to it. **Both are unencrypted**, so don't share those files.
 - The web page also loads its font from Google Fonts.
-- The terminal runs code on your computer with your permissions. Read code written by a model before you run it.
+- The agent keeps copies of the files it replaces in the `ai_extender_copies` folder next to the program for 30 days, so that they can be put back.
+- The agent and the terminal run commands on your computer with your permissions. Read a command before you allow it.
 
 ## Development
 
-There are three source files and no dependencies: `ai_extender.py` (proxy and program), `index.html` (web page and interface) and `ai-extender-cli.py` (terminal chat).
+There are three source files and no dependencies: `ai_extender.py` (proxy and program), `index.html` (web page and interface) and `ai-extender-cli.py` (terminal agent).
 
 ```
 python ai_extender.py               # run

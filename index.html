@@ -178,7 +178,9 @@ dialog h2 { font-size: 22px; line-height: 1.2; margin: 0; }
 body.chatting { height: 100dvh; overflow: hidden; }
 body.chatting > :not(#chat, dialog, script) { display: none; }
 #chat { height: 100dvh; display: grid; grid-template-columns: 270px minmax(0, 1fr); }
-#chat.app { grid-template-columns: 250px minmax(0, 1fr) clamp(220px, var(--panel, 340px), 100vw - 570px); }
+#chat.app { grid-template-columns: 250px minmax(0, 1fr); }
+#chat.agent { grid-template-columns: 250px minmax(0, 1fr) clamp(220px, var(--panel, 340px), 100vw - 570px); }
+#chat:not(.agent) .tofile { display: none; }
 #side { background: var(--soft); display: flex; flex-direction: column; gap: 8px; padding: 14px 12px; min-height: 0; }
 #side .s { background: var(--bg); }
 #side .s:hover { background: var(--line); }
@@ -231,7 +233,7 @@ body.chatting > :not(#chat, dialog, script) { display: none; }
 .think.busy summary::-webkit-details-marker { display: none; }
 .think.busy summary::before { content: ""; width: 15px; height: 15px; border: 2px solid var(--line); border-top-color: var(--link); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(1turn); } }
-@media (prefers-reduced-motion: reduce) { .think.busy summary::before { animation-duration: 4s; } }
+@media (prefers-reduced-motion: reduce) { .think.busy summary::before, .step.live .mark { animation-duration: 4s; } }
 .think > div { white-space: pre-wrap; border-left: 2px solid var(--line); padding-left: 14px; margin-top: 8px; max-height: 320px; overflow-y: auto; }
 .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
 .md p { white-space: pre-wrap; max-width: none; margin: 0 0 12px; }
@@ -260,6 +262,31 @@ code, pre { font-family: Consolas, ui-monospace, monospace; }
 #write { padding: 10px 20px 16px; max-width: 820px; width: 100%; margin: 0 auto; }
 #write > div { display: flex; gap: 10px; align-items: flex-end; }
 #write textarea { flex: 1; font: inherit; color: var(--ink); background: var(--soft); border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; min-height: 50px; max-height: 40dvh; resize: none; field-sizing: content; }
+#modes { display: flex; flex-wrap: wrap; gap: 6px 16px !important; align-items: center !important; margin-bottom: 8px; font-size: 14px; }
+#modes .seg { display: flex; padding: 3px; gap: 3px; background: var(--soft); border: 1px solid var(--line); border-radius: 12px; }
+#modes .seg button { min-height: 32px; padding: 0 14px; font-size: 14px; border-radius: 9px; background: none; color: var(--muted); }
+#modes .seg button[aria-pressed=true] { background: var(--pick); color: var(--ink); }
+#modes label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+#filled { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+#talk > .step { margin-bottom: 6px; font-size: 14px; color: var(--muted); }
+#talk > .step:has(+ :not(.step)), #talk > .step:last-child { margin-bottom: 20px; }
+.step summary, .step > div { display: flex; gap: 9px; align-items: baseline; overflow-wrap: anywhere; }
+.step summary { cursor: pointer; list-style: none; } .step summary::-webkit-details-marker { display: none; }
+.step summary:hover { color: var(--ink); }
+.step summary::after { content: "›"; transition: rotate .15s; } .step[open] summary::after { rotate: 90deg; }
+.step .mark { flex: none; width: 8px; height: 8px; border-radius: 50%; background: light-dark(#1f8a4c, #57c785); } .step.no .mark { background: light-dark(#b3261e, #ff9d94); }
+.step.live .mark { width: 12px; height: 12px; align-self: center; background: none; border: 2px solid var(--line); border-top-color: var(--link); animation: spin .8s linear infinite; }
+.step pre { margin: 8px 0 0 17px; padding: 10px 14px; max-height: 300px; overflow: auto; background: var(--soft); border-radius: 10px; font-size: 13px; line-height: 1.5; color: var(--ink); white-space: pre-wrap; }
+.step pre:empty { display: none; }
+.step .plus { color: light-dark(#1f7a44, #6fd69a); } .step .minus { color: light-dark(#b3261e, #ff9d94); }
+#talk > .allow { padding: 16px; border: 1px solid var(--link); border-radius: 14px; }
+.allow pre { margin: 10px 0 14px; padding: 10px 14px; max-height: 200px; overflow: auto; background: var(--soft); border-radius: 10px; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.allow > div { display: flex; flex-wrap: wrap; gap: 8px; }
+#talk > .mark-line { color: var(--muted); font-size: 14px; }
+.mark-line div { white-space: pre-wrap; border-left: 2px solid var(--line); padding-left: 14px; margin-top: 8px; max-height: 360px; overflow-y: auto; } .mark-line summary { cursor: pointer; }
+#told { max-height: 300px; overflow: auto; font-size: 13px; white-space: pre-wrap; background: var(--soft); border-radius: 10px; padding: 12px; margin: 8px 0 0; }
+#prefs summary { cursor: pointer; font-weight: 500; }
+#info button { min-height: 28px; margin-left: 8px; }
 #info { font-size: 14px; color: var(--muted); min-height: 21px; margin: 0 4px 6px; max-width: none; }
 #prefs { width: min(440px, calc(100vw - 32px)); }
 #prefs form { display: grid; gap: 18px; padding: 26px; }
@@ -287,12 +314,12 @@ code, pre { font-family: Consolas, ui-monospace, monospace; }
 #term .s { background: #232842; color: #e3e7f5; min-height: 30px; }
 #term pre { flex: 1; min-height: 0; overflow: auto; margin: 0; font-size: 13px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 #term input { width: 100%; font: 13px Consolas, monospace; color: inherit; background: #1a1e34; border: 1px solid #343b5e; border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
-@media (max-width: 1080px) { #chat.app { grid-template-columns: 210px minmax(0, 1fr) clamp(220px, var(--panel, 280px), 100vw - 530px); } #speeds { gap: 12px; } }
+@media (max-width: 1080px) { #chat.app { grid-template-columns: 210px minmax(0, 1fr); } #chat.agent { grid-template-columns: 210px minmax(0, 1fr) clamp(220px, var(--panel, 280px), 100vw - 530px); } #speeds { gap: 12px; } }
 @media (max-width: 760px) { #picker .row { grid-template-columns: 44px minmax(0, 1fr); } }
 @container (max-width: 600px) { #with { order: 4; flex: 1 1 100%; } #speeds { margin-right: auto; } }
 @media (max-width: 820px) {
   #with { order: 4; flex: 1 1 100%; } #menu { margin-right: auto; }
-  #chat, #chat.app { grid-template-columns: minmax(0, 1fr); }
+  #chat, #chat.app, #chat.agent { grid-template-columns: minmax(0, 1fr); }
   #menu { display: block; }
   #side { display: none; position: fixed; inset: 0 60px 0 0; z-index: 2; box-shadow: 0 0 0 100vmax rgb(8 12 40 / .55); }
   #side.open { display: flex; }
@@ -397,6 +424,14 @@ code, pre { font-family: Consolas, ui-monospace, monospace; }
     <div id="talk" tabindex="0" role="log" aria-label="Conversation"></div>
     <form id="write">
       <p id="info" role="status"></p>
+      <div id="modes" hidden>
+        <span class="seg" role="group" aria-label="Mode">
+          <button type="button" data-mode="chat" title="An ordinary conversation, nothing is added to your messages">Chat</button>
+          <button type="button" data-mode="agent" title="Works with files in the folder and runs commands with your permission">Agent</button>
+        </span>
+        <label id="webRow" title="The agent looks things up with curl in the terminal, for free"><input id="web" type="checkbox"> Web search</label>
+        <span id="filled"></span>
+      </div>
       <div>
         <textarea id="text" rows="1" placeholder="Write a message" aria-label="Message"></textarea>
         <button id="send">Send</button>
@@ -443,7 +478,7 @@ code, pre { font-family: Consolas, ui-monospace, monospace; }
     <div class="ways">
       <section>
         <h3>In the program</h3>
-        <p>Works with files in a folder you choose, runs code in a terminal, and shares the same budget with Claude Code, Codex and OpenCode.</p>
+        <p>Has an agent that works with files in a folder you choose and runs commands, a terminal, and shares the same budget with Claude Code, Codex and OpenCode.</p>
         <a id="whereGet" class="btn" target="_blank" rel="noopener"></a>
         <button id="whereOther" class="s" type="button">Use on other systems</button>
         <button id="whereCli" class="s" type="button">Use in the terminal</button>
@@ -754,6 +789,9 @@ async function save(kind, item) {
   catch (err) { $("info").textContent = "Couldn't save: " + (err.name === "QuotaExceededError" ? "the browser's storage is full, delete old chats" : err.message); }
 }
 
+/* Only the settings of a chat. The program keeps the conversation itself, and another window or the terminal may have gone on with it */
+const saveSettings = c => save("chat", LOCAL ? { ...c, messages: undefined } : c);
+
 /* ── Theme ── */
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme;
@@ -770,7 +808,7 @@ for (const b of document.querySelectorAll(".theme")) b.onclick = () => {
 /* ── Profiles: one per budget and hours ── */
 function profileFor(budget, hours) {
   const id = `${budget}-${hours}`;
-  return profiles[id] ??= { id, budget, hours, freeAt: 0, month: "", spent: 0, day: "", busy: 0 };
+  return profiles[id] ??= { id, budget, hours, paidUntil: 0, month: "", spent: 0, day: "", busy: 0 };
 }
 /* Resets the counters when a new month or day starts. busy guards the daily limit,
    today, worked (this month) and total are the time from sending a message to the end of its answer */
@@ -842,10 +880,10 @@ function startChat() {
   newChat(p, chosen);
 }
 function newChat(p, model, folder) {
-  const like = Object.values(chats).filter(c => c.model === model).sort((a, b) => b.updated - a.updated)[0];
+  const like = Object.values(chats).filter(c => c.model === model && !c.once).sort((a, b) => b.updated - a.updated)[0];
   // An untouched chat isn't saved, so opening the page twice leaves no empty records
   showChat({ id: crypto.randomUUID?.() || Date.now() + "-" + Math.random(), profile: p.id, model, title: "New chat", updated: Date.now(),
-    messages: [], settings: { ...like?.settings }, cost: 0, folder: folder || "" });
+    messages: [], settings: { ...like?.settings }, cost: 0, folder: folder || "", mode: LOCAL && chat?.mode || "chat" });
 }
 function showChat(c) {
   chat = c;
@@ -853,15 +891,22 @@ function showChat(c) {
   $("chat").hidden = false;
   $("side").classList.remove("open");
   $("talk").replaceChildren(...c.messages.map(messageNode));
-  if (job?.chat === c && !c.messages.includes(job.msg)) $("talk").append(messageNode(job.msg));   // still waiting for its first words
-  if (!c.messages.length) $("talk").append(Object.assign(el("p", "", "Ask the model anything."), { id: "empty" }));
+  if (job?.chat === c && job.msg && !c.messages.includes(job.msg)) $("talk").append(messageNode(job.msg));   // still waiting for its first words
+  if (!c.messages.length) $("talk").append(Object.assign(el("div", "", "Ask the model anything."), { id: "empty" }));
+  if (job?.agent && job.chat === c) drawAgent();
+  drawMode();
   $("talk").scrollTop = $("talk").scrollHeight;
   drawTop();
   drawList();
   drawSend();
-  if (LOCAL) showFolder();
+  if (LOCAL) {
+    showFolder();
+    if (!job) renew(c).catch(fail);
+  }
+  if (drafts.has(c.id) && !$("text").value) { $("text").value = drafts.get(c.id); drafts.delete(c.id); }
   $("text").focus();
 }
+const drafts = new Map();   // chat id -> a message that couldn't be sent because another chat was opened
 function drawTop() {
   const r = modelOf(chat), p = profiles[chat.profile];
   $("gear").disabled = !r;
@@ -886,14 +931,15 @@ async function useModel(r) {
     if (LOCAL) await config({ model: r.id, read_tps: r.read, write_tps: r.write, budget_month: p.budget, hours_per_day: p.hours, auto_speed: true });
   } catch (err) { return fail(err); }
   c.model = r.id;
-  if (chats[c.id]) save("chat", c);
+  if (chats[c.id]) saveSettings(c);
   if (LOCAL) syncLocal();
   drawTop();
   drawList();
 }
 function drawPicker() {
   const p = profiles[chat.profile], needle = $("pickerSearch").value.trim().toLowerCase(), now = modelOf(chat)?.id;
-  const found = modelsFor(p, models, $("pickerFree").checked).filter(r => `${r.id} ${r.maker} ${r.name}`.toLowerCase().includes(needle));
+  const list = agentMode() ? models.filter(canWork) : models;   // the agent needs a model that can use tools
+  const found = modelsFor(p, list, $("pickerFree").checked).filter(r => `${r.id} ${r.maker} ${r.name}`.toLowerCase().includes(needle));
   $("pickerRows").replaceChildren(...found.map(r => {
     const row = button("", () => { $("picker").close(); useModel(r); }, "row");
     row.append(...rowParts(r));
@@ -906,7 +952,7 @@ $("with").onclick = () => {
   const p = profiles[chat.profile], r = modelOf(chat);
   $("pickerSearch").value = "";
   $("pickerFree").checked = !!r && !r.pi && !r.po;
-  $("pickerFor").textContent = p.budget ? `Top speeds for this profile: $${fmt(p.budget, 7)} a month, ${fmt(p.hours)} h a day` : "This profile has no monthly limit";
+  $("pickerFor").textContent = (!agentMode() ? "" : canWork(modelOf(chat) || {}) ? "Models that can work as an agent. " : "The current model can't use tools, so it can't work as an agent. These can. ") + (p.budget ? `Top speeds for this profile: $${fmt(p.budget, 7)} a month, ${fmt(p.hours)} h a day` : "This profile has no monthly limit");
   drawPicker();
   $("picker").showModal();
   $("pickerRows").querySelector("[aria-current]")?.scrollIntoView({ block: "center" });
@@ -992,7 +1038,7 @@ function reasoningBody(r, s) {
 }
 $("gear").onclick = () => {
   const r = modelOf(chat), s = chat.settings, info = r.reasoning, fields = [];
-  const changed = () => { if (chats[chat.id]) save("chat", chat); };
+  const changed = () => { if (chats[chat.id]) saveSettings(chat); };
   const efforts = (info?.supported_efforts || []).filter(x => x !== "none");
   const effort = el("select");
   if (info || r.params.includes("reasoning")) {
@@ -1022,6 +1068,7 @@ $("gear").onclick = () => {
   };
   number("temperature", "Temperature", "0 is strict, higher is more varied", { min: 0, max: 2, step: 0.1 });
   number("max_tokens", "Longest answer, tokens", "Includes thinking", { min: 1, step: 1 });
+  if (LOCAL) fields.push(...agentFields(changed));
   $("fields").replaceChildren(...fields.length ? fields : [el("p", "", "This model has no settings to change.")]);
   $("rekey").hidden = LOCAL;
   $("forget").hidden = LOCAL || !hasKey();
@@ -1423,7 +1470,7 @@ function guessName(lang, code, before) {
 function codeNode(lang, code, actions, before) {
   const bar = el("div"), label = el("span", "", lang || "text");
   const copy = button("Copy", async () => { await navigator.clipboard.writeText(code); copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy"; }, 1500); });
-  const normal = () => bar.replaceChildren(label, copy, ...LOCAL && actions ? [button("Save to file", ask)] : []);
+  const normal = () => bar.replaceChildren(label, copy, ...LOCAL && actions ? [button("Save to file", ask, "s tofile")] : []);
   async function ask() {
     if (!chat.folder && !await pickFolder()) return;
     const name = el("input");
@@ -1434,7 +1481,7 @@ function codeNode(lang, code, actions, before) {
       try {
         const { path } = await api("save", { folder: chat.folder, path: name.value.trim(), content: code + "\n", overwrite });
         label.textContent = `Saved as ${path}`;
-        bar.replaceChildren(label, copy, ...RUNS.test(path) ? [button("Run", () => run(path))] : [], button("Save again", ask));
+        bar.replaceChildren(label, copy, ...RUNS.test(path) ? [button("Run", () => run(path), "s tofile")] : [], button("Save again", ask, "s tofile"));
         drawTree();
       } catch (err) {
         overwrite = err.status === 409;
@@ -1445,7 +1492,7 @@ function codeNode(lang, code, actions, before) {
     const note = el("span");
     name.oninput = () => { overwrite = false; ok.textContent = "Save"; note.textContent = ""; };
     name.onkeydown = e => { if (e.key === "Enter") ok.click(); if (e.key === "Escape") normal(); };
-    bar.replaceChildren(name, ok, button("Cancel", normal), note);
+    bar.replaceChildren(name, ok, button("Cancel", normal, "s cancel"), note);
     name.focus();
   }
   normal();
@@ -1480,7 +1527,16 @@ function visibleTokens(usage, thinks) {
 }
 
 function messageNode(msg) {
+  const node = makeNode(msg);
+  nodeOf.set(msg, node);
+  return node;
+}
+const nodeOf = new WeakMap();   // message -> its place on the page
+function makeNode(msg) {
   if (msg.role === "user") return el("div", "me", msg.content);
+  if (msg.role === "tool") return stepNode(msg);
+  if (msg.role === "note") return el("p", "mark-line", msg.content);
+  if (msg.role === "compact") return compactNode(msg);
   const box = el("div", "it"), think = el("details", "think", el("summary"), el("div")), body = el("div", "md");
   box.append(el("div", "rate"), think, body);
   const live = job?.msg === msg;
@@ -1496,7 +1552,8 @@ function drawRate(rate, tps, live) {
 function drawMessage(box, msg, live) {
   const [rate, think, body] = box.children, hidden = think.lastChild;
   drawRate(rate, live ? job.meter.now() : msg.tps, live);
-  const busy = live && !msg.content;   // a spinner holds the place of the coming answer
+  const busy = live && !msg.content && !msg.tool_calls;   // a spinner holds the place of the coming answer
+  box.hidden = !live && !msg.content && !msg.reasoning;   // an agent's step may have nothing but an action
   think.hidden = !busy && !msg.reasoning;
   think.classList.toggle("busy", busy);
   hidden.hidden = !msg.reasoning;
@@ -1543,6 +1600,7 @@ async function receive(body, signal, inbox) {
         const obj = JSON.parse(data), delta = obj.choices?.[0]?.delta;
         if (obj.error) throw new Error(obj.error.message || "The model returned an error");
         if (obj.usage) inbox.usage = obj.usage;
+        if (obj.provider) inbox.provider = obj.provider;
         if (delta?.reasoning) inbox.thinks = true;
         inbox.tokens += estTokens((delta?.reasoning || "") + (delta?.content || ""));
         const size = (delta?.reasoning || "").length + (delta?.content || "").length;
@@ -1564,22 +1622,64 @@ function checkLimits(p) {
   if (p.budget && p.spent >= p.budget) throw new Error(`The $${fmt(p.budget, 7)} budget for this month is used up.`);
   if (p.hours < 24 && p.busy >= p.hours * 3600) throw new Error(`Today's ${fmt(p.hours)} working hours are used up.`);
 }
+/* The budget is kept only by the speeds, nothing ever pauses for it. Being 5 minutes ahead of the budget halves the speed.
+   How long the work takes then, in ms: the longer it is, the more of the difference it makes up for, but never more than there is */
+const stretch = (ms, ahead) => ms + Math.max(0, ahead) * (1 - Math.exp(-ms / 300_000));
+/* What every provider of the model offers. The list loads in the background: it is empty or old until then */
+const offers = {};
+function providers(model) {
+  const found = offers[model] ??= { list: [], again: 0 };
+  if (LOCAL || Date.now() < found.again) return found;   // the program sets the speed itself
+  found.again = (found.begun = Date.now()) + 30 * 60_000;
+  found.ready = fetch(`https://openrouter.ai/api/v1/models/${model}/endpoints`, { signal: AbortSignal.timeout(30_000) }).then(res => res.json()).then(({ data }) => {
+    found.list = data.endpoints.map(e => ({ name: e.provider_name, slug: e.tag, pricing: e.pricing, tier: e.service_tier, down: e.status < 0 }));
+  }).catch(() => { found.again = Date.now() + 60_000; });
+  return found;
+}
+/* The prices of this moment for a prompt of this size, $ per token: some depend on the hour or on the length of the prompt */
+function pricedNow({ overrides, ...pricing }, tokens) {
+  const now = new Date(), clock = now.getUTCHours() * 100 + now.getUTCMinutes(), day = now.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" }).toLowerCase();
+  let long = null;   // the prices of long prompts: only the highest step counts, after all the others
+  for (const rule of overrides || []) {
+    const start = rule.utc_start || 0, end = rule.utc_end || 2400;
+    if (rule.utc_days && !rule.utc_days.includes(day) || rule.min_unit_index != null || !(start < end ? clock >= start && clock < end : clock >= start || clock < end)) continue;
+    if (rule.min_prompt_tokens == null) Object.assign(pricing, rule);
+    else if (tokens > rule.min_prompt_tokens && !(long?.min_prompt_tokens > rule.min_prompt_tokens)) long = rule;
+  }
+  const { prompt, completion } = { ...pricing, ...long };
+  return { read: +prompt || 0, write: +completion || 0 };
+}
+/* The offers from the cheapest one for a prompt of this size and an answer of 500 tokens; those that don't work now are at the end.
+   OpenRouter uses the slower half-price tier by itself only for open models. The other tiers cost more */
+function cheapest(model, prompt) {
+  const tiers = models.find(m => m.id === model)?.hugging_face_id ? ["default", "flex"] : ["default"];
+  return providers(model).list.filter(o => tiers.includes(o.tier || "default")).map(o => ({ ...o, ...pricedNow(o.pricing, prompt) }))
+    .sort((a, b) => a.down - b.down || prompt * (a.read - b.read) + 500 * (a.write - b.write));
+}
+/* Milliseconds per token of the prompt and of the answer, at the prices of the provider that runs the model */
+function tokenTime(p, r, provider, prompt) {
+  const real = p.budget && cheapest(r.id, prompt).find(o => o.name === provider);
+  const time = (price, speed) => (price ? price * monthSeconds(p) / p.budget : speed ? 1 / speed : 0) * 1000;
+  return { read: time(real && real.read, r.read), write: time(real && real.write, r.write) };
+}
 /* Real tokens and cost, and how many seconds of the budget they take */
 function bill(p, r, inbox, prompt) {
   const u = inbox.usage || {}, tokensIn = u.prompt_tokens || prompt, tokensOut = u.completion_tokens || inbox.tokens;
-  const cost = u.cost ?? (tokensIn * r.pi + tokensOut * r.po) / 1e6;
-  const hold = Math.max((r.read ? tokensIn / r.read : 0) + (r.write ? tokensOut / r.write : 0), p.budget ? cost * monthSeconds(p) / p.budget : 0);
+  const offer = u.cost == null && cheapest(r.id, tokensIn).find(o => o.name === inbox.provider) || { read: r.pi / 1e6, write: r.po / 1e6 };
+  const cost = u.cost ?? tokensIn * offer.read + tokensOut * offer.write;
+  const time = tokenTime(p, r, inbox.provider, tokensIn);
+  const hold = Math.max((tokensIn * time.read + tokensOut * time.write) / 1000, p.budget ? cost * monthSeconds(p) / p.budget : 0);
   return { tokensOut, cost, hold };
 }
 function settle(p, r, c, inbox, prompt, started, begun) {
   if (!inbox.accepted) return;
-  const { cost, hold: due } = bill(p, r, inbox, prompt), hold = Math.max(due, (Date.now() - started) / 1000);
+  const { cost, hold } = bill(p, r, inbox, prompt), before = Math.max(p.paidUntil || 0, started), after = Math.max(before + hold * 1000, Date.now());
   c.cost += cost;
   if (LOCAL) return;   // the program keeps its own records
   roll(p);
-  p.freeAt = started + hold * 1000;
+  p.paidUntil = after;
   p.spent += cost;
-  p.busy += hold;
+  p.busy += (after - before) / 1000;
   p.today += (Date.now() - begun) / 1000;
   p.worked += (Date.now() - begun) / 1000;
   p.total += (Date.now() - begun) / 1000;
@@ -1608,8 +1708,9 @@ async function send(text) {
     if (dirty) draw(); else if (mine.node) drawRate(mine.node.firstChild, mine.meter.now(), true);
     if (msg.content && Date.now() - saved > 3000) { saved = Date.now(); save("chat", c); }
   }, 80);
-  const body = { model: r.id, messages: c.messages.map(({ role, content }) => ({ role, content })), stream: true, usage: { include: true }, ...reasoningBody(r, c.settings) };
+  const body = { model: r.id, messages: plainMessages(c.messages), stream: true, usage: { include: true }, ...reasoningBody(r, c.settings) };
   if (LOCAL) body.profile = { budget: p.budget, hours: p.hours };   // the program keeps the chat to its own budget
+  else body.provider = { sort: "price" };
   for (const name of ["temperature", "max_tokens"]) if (c.settings[name] !== undefined && r.params.includes(name)) body[name] = c.settings[name];
   const prompt = body.messages.reduce((n, m) => n + estTokens(m.content) + 4, 0);
 
@@ -1618,19 +1719,25 @@ async function send(text) {
     if (!LOCAL) {
       Object.assign(p, (await store.load()).profile[p.id]);   // another tab may have used this profile
       checkLimits(p);
-      // What the previous answer couldn't even out, for example when it was stopped halfway
-      for (let left; (left = p.freeAt - Date.now()) > 0;) await pause(Math.min(left, 250), signal);
     }
-    const started = Date.now();
+    const started = Date.now(), read = !LOCAL && r.read ? prompt / r.read * 1000 : 0;
+    // The moment up to which the budget is used. It may be ahead, for example when the previous answer was stopped halfway
+    let paidUntil = Math.max(p.paidUntil || 0, started);
+    const readDone = started + stretch(read, paidUntil - started);
     try {
+      if (!LOCAL) {   // the cheapest provider; the next one in the list only when the one before it can't take the request
+        const { ready, begun } = providers(r.id);
+        await Promise.race([ready, pause(Math.max(0, begun + 2000 - Date.now()), signal)]);
+        const order = cheapest(r.id, prompt).slice(0, 10).map(o => o.slug);
+        if (order.length) body.provider.order = order;
+      }
       receive(body, signal, inbox);
       // Reading: the request is already on its way, the answer waits in the inbox
-      for (let left; !LOCAL && r.read && (left = started + prompt / r.read * 1000 - Date.now()) > 0;) {
+      for (let left; (left = readDone - Date.now()) > 0;) {
         if (inbox.error && !inbox.accepted) throw inbox.error;
         await pause(Math.min(left, 250), signal);
       }
-      const rate = LOCAL ? 0 : r.write;
-      let sent = 0, real = null;
+      let sent = 0, real = null, first = !LOCAL;
       for (let due = performance.now();;) {
         if (!inbox.parts.length) {
           if (inbox.done) break;
@@ -1638,19 +1745,29 @@ async function send(text) {
           due = Math.max(due, performance.now());
           continue;
         }
+        if (first) {   // now it is known who read the prompt: a dearer provider reads it more slowly
+          first = false;
+          const read = prompt * tokenTime(p, r, inbox.provider, prompt).read;
+          due = Math.max(due, performance.now() + started + stretch(read, paidUntil - started) - Date.now());
+          paidUntil += read;
+        }
         if (due > performance.now()) { await pause(Math.min(250, due - performance.now()), signal); continue; }
         const part = inbox.parts.shift();
-        if (rate) {
+        const pace = LOCAL ? 0 : tokenTime(p, r, inbox.provider, prompt).write;
+        if (pace) {
           const tokens = estTokens(part.text ?? part.thought);
-          let wait = tokens / rate * 1000;
+          let wait = tokens * pace;
           if (inbox.usage) {   // the model has finished: pace the rest by real tokens, to end exactly on budget
             real ??= bill(p, r, inbox, prompt);
+            const most = Math.max(2 * wait, 1000);
             wait *= real.tokensOut / Math.max(inbox.tokens, 1);
             const left = Math.max(inbox.tokens - sent, tokens, 1);
-            wait = Math.max(wait, Math.min(2 * wait, tokens / left * (started + real.hold * 1000 - Date.now())));
+            // Tokens that were never shown would freeze a short answer: the next ones make up for them
+            wait = Math.min(most, Math.max(wait, Math.min(2 * wait, tokens / left * (started + real.hold * 1000 - Date.now()))));
           }
           sent += tokens;
-          due += wait;
+          due += stretch(wait, paidUntil - Date.now());
+          paidUntil += wait;
         }
         mine.meter.add(part.tokens ?? estTokens(part.text ?? part.thought) * (inbox.usage && visibleTokens(inbox.usage, inbox.thinks) / inbox.tokens || 1));
         if (part.thought) {
@@ -1691,11 +1808,24 @@ async function send(text) {
 function drawSend() {
   $("send").textContent = job?.chat === chat ? "Stop" : "Send";
   drawInfo();
+  drawMode();
 }
+/* A message in front of the usual line, whose button stays */
+function tell(text) {
+  infoSeen = "";
+  drawInfo();
+  $("info").prepend(text, $("info").textContent ? " · " : "");
+}
+let infoSeen = "";   // the line is redrawn only when it changes, so its button can be clicked and errors stay readable
 function drawInfo() {
   if (!chat) return;
-  if (job) $("info").textContent = job.chat !== chat ? "Another chat is still answering." : "";
-  else $("info").textContent = chat.cost ? `This chat has cost $${fmt(chat.cost)}` : "";
+  const files = agentMode() && chat.changed || [], line = !job ? "" : job.chat !== chat ? "Another chat is still answering." : job.agent ? job.line : "";
+  const key = JSON.stringify([chat.id, !!job, line, chat.cost, files]);
+  if (key === infoSeen) return;
+  infoSeen = key;
+  if (job) return void ($("info").textContent = line);
+  $("info").replaceChildren([chat.cost ? `This chat has cost $${fmt(chat.cost)}` : "", files.length ? `Changed: ${files.slice(0, 3).join(", ")}${files.length > 3 ? ` and ${files.length - 3} more` : ""}` : ""].filter(Boolean).join(" · "),
+    ...files.length ? [button("Undo", undoAgent)] : []);
 }
 $("write").onsubmit = e => {
   e.preventDefault();
@@ -1703,6 +1833,7 @@ $("write").onsubmit = e => {
   const text = $("text").value.trim();
   if (!text || !modelOf(chat)) return;
   if (!hasKey()) return askKey(() => $("write").requestSubmit());
+  if (LOCAL) return submitLocal(text);
   $("text").value = "";
   document.querySelectorAll("#talk > .bad").forEach(b => b.remove());
   send(text);
@@ -1721,9 +1852,291 @@ function quote(title, body, lang = "") {
   $("text").scrollTop = $("text").scrollHeight;
 }
 
+/* ── Agent: only inside the program ──
+   The program does the work and keeps the conversation. This page starts it, shows what happens and answers its questions.
+   What the agent is told can be read in the chat's settings */
+const agentMode = () => LOCAL && chat?.mode === "agent";
+const canWork = m => (m.supported_parameters || []).includes("tools");
+const short = n => n >= 999500 ? fmt(n / 1e6) + "M" : n >= 1000 ? fmt(n / 1000) + "k" : fmt(n);
+/* How much the model can hold, or the smaller size chosen in the settings */
+function contextOf(c) {
+  const m = models.find(m => m.id === c.model), most = Math.min(...[m?.context_length, m?.top_provider?.context_length].filter(Boolean));
+  return { most, size: Math.min(most, c.settings.context || most) };
+}
+/* The part of the conversation an ordinary chat sends: words only, and a summary in place of what was compacted */
+function plainMessages(messages) {
+  const at = messages.findLastIndex(m => m.role === "compact"), out = [];
+  if (at >= 0) out.push({ role: "user", content: "[A summary of the conversation so far]\n" + messages[at].content });
+  messages.forEach(({ role, content }, i) => {
+    if (i < (at >= 0 ? messages[at].from : 0) || !content || !(role === "user" || role === "assistant")) return;
+    if (out.at(-1)?.role === role && (at >= 0 || role === "assistant")) out.at(-1).content += "\n\n" + content; else out.push({ role, content });
+  });
+  return out;
+}
+function isFull(c, text) {
+  const { size } = contextOf(c), used = estTokens(text) + plainMessages(c.messages).reduce((n, m) => n + estTokens(m.content) + 4, 0);
+  return used * (c.ratio || 1) > size - Math.min(size * .25, 32000);
+}
+async function sendCompacted(text) {
+  const c = chat, ready = await runAgent(c, { compact: true, toSend: true });
+  if (!chats[c.id]) return;   // deleted meanwhile
+  if (chat !== c) {
+    drafts.set(c.id, text);
+    fail(new Error(`The message in “${c.title}” wasn't sent, because you have opened another chat. It waits there.`));
+  } else if (ready && !job) send(text);
+  else $("text").value = [text, $("text").value].filter(Boolean).join("\n\n");
+}
+/* Takes the newest state of the chat from the program: another window or the terminal may have gone on with it.
+   Returns false if the agent is working in it, and shows that work */
+async function renew(c) {
+  if (!chats[c.id]) return true;
+  const { chat: saved, live } = await api("chat", { id: c.id });
+  if (job || !saved) return !job;
+  if (JSON.stringify(saved.messages) !== JSON.stringify(c.messages)) takeChat(c, saved);
+  if (live && chat === c) { runAgent(c); return false; }
+  return !live;
+}
+let checking = false;
+async function submitLocal(text) {
+  const c = chat;
+  if (checking) return;
+  checking = true;
+  try {
+    if (!await renew(c)) return fail(new Error("The agent is working in this chat in another window. Send the message when it has finished."));
+  } catch (err) { return fail(err); } finally { checking = false; }
+  if (job || chat !== c) return;
+  if (agentMode()) return startAgent(text);
+  $("text").value = "";
+  document.querySelectorAll("#talk > .bad").forEach(b => b.remove());
+  c.messages.length && isFull(c, text) ? sendCompacted(text) : send(text);
+}
+function drawMode() {
+  $("modes").hidden = !LOCAL;
+  if (!LOCAL || !chat) return;
+  const on = agentMode(), used = chat.context;
+  $("tools").hidden = !on;   // the folder and the terminal belong to the agent
+  $("chat").classList.toggle("agent", on);
+  for (const b of document.querySelectorAll("#modes [data-mode]")) {
+    b.setAttribute("aria-pressed", String((b.dataset.mode === "agent") === on));
+    b.disabled = job?.chat === chat;
+  }
+  $("pickFolder").disabled = !!job?.agent && job.chat === chat;   // the work goes on in the folder where it began
+  $("webRow").hidden = !on;
+  $("web").checked = !!chat.settings.web;
+  $("web").disabled = job?.chat === chat;
+  $("filled").textContent = used ? `Context ${short(used.used)} of ${short(contextOf(chat).size || used.limit)}` : "";
+  $("text").placeholder = on ? "Give the agent a task" : "Write a message";
+  if (!$("empty")) return;
+  if (!on) return $("empty").replaceChildren("Ask the model anything.");
+  $("empty").replaceChildren(el("p", "", "The agent works in the attached folder: it reads and changes files, runs commands and checks the result. It asks before every command and deletion, and its changes to files can be undone."),
+    ...chat.folder ? [] : [button("Attach a folder", pickFolder, "blue")]);
+}
+for (const b of document.querySelectorAll("#modes [data-mode]")) b.onclick = () => {
+  chat.mode = b.dataset.mode;
+  if (chats[chat.id]) saveSettings(chat);
+  for (const cancel of document.querySelectorAll("#talk .cancel")) cancel.click();
+  drawMode();
+  drawInfo();
+  showFolder();
+  $("text").focus();
+};
+$("web").onchange = () => { chat.settings.web = $("web").checked; if (chats[chat.id]) saveSettings(chat); };
+
+async function startAgent(text) {
+  const c = chat;
+  if (!canWork(models.find(m => m.id === c.model) || {})) {
+    return $("with").click();   // the list says why
+  }
+  if (!c.folder && !await pickFolder()) return fail(new Error("The agent needs a folder to work in."));
+  if (job || chat !== c) return;
+  $("text").value = "";
+  document.querySelectorAll("#talk > .bad").forEach(b => b.remove());
+  $("empty")?.remove();
+  if (!chats[c.id]) c.updated = Date.now();
+  chats[c.id] = c;
+  if (!await runAgent(c, { text }) && chat === c && !$("text").value && !c.messages.some(m => m.content === text)) $("text").value = text;   // it didn't even start
+}
+/* Starts the work, or joins the one that is going on, and shows it to the end. Returns whether it has finished well */
+async function runAgent(c, start) {
+  const mine = job = { chat: c, agent: true, abort: { abort: () => { mine.stopped = true; api("agent_stop", { id: c.id }).catch(fail); } }, profile: profiles[c.profile], begun: 0,
+    msg: null, node: null, meter: speedMeter(), line: "", ask: null, call: null, output: "", from: Date.now() };
+  let error = "", seq = 0, live = true;
+  drawSend();
+  try {
+    if (start) await store.put("chat", (await api("chat", { id: c.id })).chat ? { ...c, messages: undefined } : c);   // whole if it was deleted in another window
+    let state = await api(start ? "agent_start" : "agent_watch", { id: c.id, ...start });
+    drawList();
+    for (;;) {
+      seq = state.seq;
+      if (state.chat) takeChat(c, state.chat); else applyEvents(c, state.events);
+      live = state.live;
+      if (!live) { error = state.short && start?.toSend ? "" : state.error; break; }   // nothing to compact: then the message itself is long
+      mine.ask = state.ask;
+      mine.line = state.ask ? "Waiting for your answer" : [state.status || "Working", state.pace, clock((Date.now() - mine.from) / 1000)].filter(Boolean).join(" · ");
+      if (chat === c) follow(drawAgent);
+      drawInfo();
+      state = await api("agent_watch", { id: c.id, since: seq, run: state.run });
+    }
+    takeChat(c, (await api("agent_watch", { id: c.id })).chat);
+  } catch (err) { if (chats[c.id]) error = err.message; }
+  job = null;
+  await refreshApp();
+  if (chat === c) follow(() => {
+    drawAgent();
+    if (error) $("talk").append(el("div", "bad", error, " ", ...start?.compact || !c.messages.length ? [] : [button("Try again", e => { e.target.parentNode.remove(); if (!job) runAgent(c, { text: "" }); })]));
+    drawTree();
+  });
+  drawSend();
+  drawList();
+  return !error && !live && !mine.stopped;
+}
+/* The program's copy of the chat takes the place of ours; settings may have been changed here meanwhile */
+function takeChat(c, from) {
+  const { settings, mode, model, ...rest } = from, moved = rest.folder !== c.folder;
+  Object.assign(c, rest);
+  if (job?.agent && job.chat === c) job.msg = null;
+  if (chat !== c) return;
+  follow(() => $("talk").replaceChildren(...c.messages.map(messageNode)));
+  if (moved) showFolder();
+  drawMode();
+}
+function applyEvents(c, events) {
+  const here = chat === c, touched = new Set();
+  const finish = () => {   // the previous message is complete
+    const msg = job.msg;
+    job.msg = null;
+    if (msg && here) touched.add(msg);
+  };
+  follow(() => {
+    for (const e of events) {
+      const msg = c.messages[e.i];
+      if (e.t === "add") {
+        finish();
+        c.messages.push(e.msg);
+        if (e.msg.role === "assistant") { job.msg = e.msg; job.meter = speedMeter(); }
+        if (e.msg.role === "tool") {
+          job.call = null;
+          if (here && e.msg.ok && !["list_files", "read_file", "search_files"].includes(e.msg.name)) drawTree();
+        }
+        if (here) $("talk").append(messageNode(e.msg));
+      } else if (e.t === "text") {
+        msg[e.key] = (msg[e.key] || "") + e.text;
+        if (e.tokens) job.meter.add(e.tokens);
+        touched.add(msg);
+      } else if (e.t === "set") {
+        Object.assign(msg, e.set);
+        touched.add(msg);
+      } else if (e.t === "drop") {
+        if (job.msg === msg) job.msg = null;
+        nodeOf.get(msg)?.remove();
+        c.messages.splice(e.i, 1);
+        touched.delete(msg);
+      } else if (e.t === "chat") {
+        const renamed = e.set.title !== c.title;
+        Object.assign(c, e.set);
+        if (renamed) drawList();
+      } else if (e.t === "call") { job.call = e; job.output = ""; }
+      else if (e.t === "output") job.output = e.text;
+    }
+    if (here) for (const msg of touched) redraw(msg);
+  });
+  if (here) drawMode();
+}
+function redraw(msg) {
+  const old = nodeOf.get(msg);
+  if (msg.role === "assistant" && old) drawMessage(old, msg, job?.msg === msg);
+  else old?.replaceWith(messageNode(msg));
+}
+/* What is going on right now, at the end of the conversation: a running command and a question */
+function drawAgent() {
+  const running = job?.call && !job.ask && ["run_command"].includes(job.call.name);
+  let live = document.querySelector("#talk > .step.live"), box = document.querySelector("#talk > .allow");
+  if (!running) live?.remove();
+  else {
+    if (!live || live.dataset.id !== job.call.id) {
+      live?.remove();
+      let command = "";
+      try { command = JSON.parse(job.call.arguments).command; } catch { /* it was too long to be shown whole */ }
+      live = el("div", "step live", el("div", "", el("span", "mark"), "Running " + command), el("pre"));
+      live.dataset.id = job.call.id;
+    }
+    if (live !== $("talk").lastElementChild) $("talk").append(live);   // moving it would scroll its output back to the top
+    const pre = live.lastChild, atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    if (pre.textContent !== job.output) { pre.textContent = job.output; if (atEnd) pre.scrollTop = pre.scrollHeight; }
+  }
+  const ask = job?.ask;
+  if (!ask) return box?.remove();
+  if (box?.dataset.id === ask.id) return;
+  box?.remove();
+  const { id } = job.chat, say = answer => async () => { box.querySelectorAll("button").forEach(b => { b.disabled = true; }); await api("agent_answer", { id, ask: ask.id, answer }).catch(fail); };
+  const [title, every] = { command: ["Run this command?", "Allow every command in this chat"], delete: ["Delete this?", "Allow every deletion in this chat"], web: ["Open this address with curl?", "Allow every web page in this chat"] }[ask.kind];
+  box = el("div", "allow", el("b", "", title), el("pre", "", ask.what), el("div", "", button("Allow", say("yes"), ""), button(every, say("always")), button("Don't allow", say("no"))));
+  box.dataset.id = ask.id;
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", title);
+  $("talk").append(box);
+  $("talk").scrollTop = $("talk").scrollHeight;   // the work waits for this
+}
+function stepNode(msg) {
+  const cls = "step" + (msg.ok ? "" : " no"), title = [el("span", "mark"), el("span", "", msg.title || msg.name)];
+  if (!msg.detail) return el("div", cls, el("div", "", ...title));
+  const pre = el("pre"), diff = msg.name === "write_file" || msg.name === "edit_file";
+  if (diff) for (const line of msg.detail.split("\n")) pre.append(el("span", line[0] === "+" ? "plus" : line[0] === "-" ? "minus" : "", line), "\n");
+  else pre.textContent = msg.detail;
+  return el("details", cls, el("summary", "", ...title), pre);
+}
+function compactNode(msg) {
+  const done = msg.messages !== undefined;
+  return el("details", "mark-line", el("summary", "", done ? `${msg.messages} earlier messages were compacted into a summary` : "Compacting the conversation…"), el("div", "", msg.content));
+}
+let undoing = false;
+async function undoAgent(e) {
+  const c = chat;
+  if (undoing || e.detail > 1) return;   // the second click of a double one would undo the task before
+  undoing = true;
+  try {
+    const { chat: saved, left, busy } = await api("agent_undo", { id: c.id });
+    takeChat(c, saved);
+    drawTree();
+    drawInfo();
+    if (left.length) tell(`Changed since then, so left as they are: ${left.join(", ")}`);
+    if (busy.length) fail(new Error(`Open in another program: ${busy.join(", ")}. Close it and press Undo again.`));
+  } catch (err) { fail(err); } finally { undoing = false; }
+}
+/* The settings that only the program has */
+function agentFields(changed) {
+  const c = chat, s = c.settings, { most } = contextOf(c);
+  const number = (name, title, hint, props) => {
+    const box = Object.assign(el("input"), { type: "number", id: "p_" + name, step: 1, ...props });
+    box.value = s[name] ?? "";
+    box.onchange = () => {
+      if (!box.reportValidity()) return;
+      if (box.value === "") delete s[name]; else s[name] = Number(box.value);
+      changed();
+      drawMode();
+    };
+    return el("label", "", title, box, el("small", "", hint));
+  };
+  const told = el("pre", "", "Loading…"), show = el("details", "", el("summary", "", "Everything the agent is told"), told);
+  told.id = "told";
+  show.ontoggle = async () => {
+    if (!show.open) return;
+    try {
+      const { prompt, tools } = await api("agent_info", { folder: c.folder, web: !!s.web });
+      told.textContent = prompt + "\n\nTools\n" + tools.map(({ function: f }) => `${f.name}(${Object.keys(f.parameters.properties).join(", ")}): ${f.description}`).join("\n");
+    } catch (err) { told.textContent = err.message; }
+  };
+  const compact = button("Compact the conversation now", () => { $("prefs").close(); runAgent(c, { compact: true }); }, "plain");
+  compact.disabled = !!job || !c.messages.length;
+  return [
+    number("context", "Context size, tokens", "When it is full, the older part becomes a summary. A smaller size makes long work faster, because every step rereads the conversation", { min: Math.min(8000, most), max: most, placeholder: `${most.toLocaleString("en")}, all the model can hold` }),
+    compact,
+    ...agentMode() ? [number("steps", "Steps of one task", "The agent stops after this many answers of the model", { min: 1, max: 10000, placeholder: "60" }), show] : []];
+}
+
 /* ── Folder and terminal: only inside the program ── */
 const localProfile = () => profileFor(appState.budget, appState.hours);
-const fail = err => { $(document.body.classList.contains("chatting") ? "info" : "status").textContent = err.message; };
+const fail = err => { if (document.body.classList.contains("chatting") && chat) tell(err.message); else $("status").textContent = err.message; };
 /* The border between the chat and the files panel; CSS keeps the width within what fits */
 function setPanel(width) {
   width ? $("chat").style.setProperty("--panel", width + "px") : $("chat").style.removeProperty("--panel");
@@ -1757,8 +2170,9 @@ async function pickFolder() {
     const { folder } = await api("pick_folder");
     if (!folder) return false;
     chat.folder = folder;
-    if (chats[chat.id]) save("chat", chat);
+    if (chats[chat.id]) saveSettings(chat);
     showFolder();
+    drawMode();
     return true;
   } catch (err) { fail(err); return false; }
 }
@@ -1770,8 +2184,9 @@ function showFolder() {
   drawTree();
 }
 async function drawTree() {
+  if (!agentMode()) return;
   const { folder } = chat;
-  if (!folder) return $("tree").replaceChildren(el("p", "muted", "Attach a folder to save code from this chat into files and run it."));
+  if (!folder) return $("tree").replaceChildren(el("p", "muted", "Attach the folder the agent should work in."));
   try {
     const { files, more } = await api("files", { folder });
     if (folder !== chat.folder) return;
@@ -1871,7 +2286,8 @@ function drawApp() {
   drawInfo();
 }
 async function refreshApp() {
-  try { appState = await api("state"); } catch (err) { appState = { ...appState, state: err.message, running: false }; fail(err); }
+  try { appState = await api("state", { page: document.hidden ? 75 : 5 }); }   // seconds until the next call at the latest
+  catch (err) { appState = { ...appState, state: err.message, running: false }; drawApp(); fail(err); infoSeen = ""; return; }
   if (models.length && appState.prices !== pricesSeen) await freshPrices();
   drawApp();
 }
@@ -1951,7 +2367,7 @@ function syncLocal() {
   update();
 }
 async function startLocal() {
-  for (const id of ["proxy", "setup", "power", "tools"]) $(id).hidden = false;
+  for (const id of ["proxy", "setup", "power"]) $(id).hidden = false;
   $("chat").classList.add("app");
   $("key").hidden = $("agreeRow").hidden = true;
   $("agree").required = false;
@@ -1965,6 +2381,9 @@ async function startLocal() {
   syncLocal();
   setInterval(refreshApp, 1000);
   await load();
+  const { ids } = await api("agent_live").catch(() => ({ ids: [] }));   // the agent goes on while the window is closed
+  const c = !job && chats[ids[0]];
+  if (c) { showChat(c); runAgent(c); }
 }
 
 /* ── Use it in Claude Code, Codex, OpenCode ──
@@ -2083,8 +2502,8 @@ const INSTALL = {
   CLI: { file: "AI-Extender-Python.zip", steps: ["Install Python 3.9 or later from python.org if you don't have it. Nothing else is needed.",
     "Unzip the files into a separate folder. Keep all of them together.",
     ["In that folder, run on macOS or Linux:", "python3 ai-extender-cli.py"], ["Or on Windows:", "py ai-extender-cli.py"],
-    "On the first start it asks for your key, budget and model. Type /help in the chat for the commands."],
-    note: "A chat and the proxy in the terminal, without a window. The same archive has the program with a window too." },
+    "On the first start it asks for your key, budget and model. Type /help for the commands."],
+    note: "The AI Extender CLI agent and the proxy in the terminal, without a window. The same archive has the program with a window too." },
 };
 const TABS = { Python: "Any system, with Python", CLI: "Terminal (CLI)" };
 function drawSystem(name) {
