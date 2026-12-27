@@ -61,7 +61,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 FROZEN = getattr(sys, "frozen", False)   # the compiled program: its data is kept next to the .exe
 HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG_FILE = HERE / "ai_extender_config.json"
@@ -218,7 +218,7 @@ def est_prompt(body):
         if isinstance(x, list):
             return sum(map(walk, x))
         if isinstance(x, dict):
-            if x.get("type") in MEDIA:
+            if str(x.get("type")) in MEDIA:
                 return 1000  # base64 must not be counted as text
             return sum(walk(v) for k, v in x.items() if k not in NOT_TEXT)
         return 0
@@ -227,6 +227,12 @@ def est_prompt(body):
     return (walk(messages) + (4 * len(messages) if isinstance(messages, list) else 0)
             + walk(body.get("system")) + walk(body.get("instructions"))
             + (est_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0))
+
+
+def has_media(x):
+    if isinstance(x, list):
+        return any(map(has_media, x))
+    return isinstance(x, dict) and (str(x.get("type")) in MEDIA or any(map(has_media, x.values())))
 
 
 # ───────────────────────────── API formats ─────────────────────────────
@@ -419,8 +425,7 @@ class Usage:
 
     def __init__(self, path):
         self.path, self.lock = path, threading.Lock()
-        self.data = {"month": "", "cost": 0.0, "in": 0, "out": 0, "requests": 0,
-                     "day": "", "busy": 0.0, "profiles": {}}
+        self.data = {"month": "", "cost": 0.0, "in": 0, "out": 0, "requests": 0, "profiles": {}, "ratios": {}}
         try:
             saved = read_json(path)
             self.data.update({k: saved[k] for k in self.data
@@ -432,15 +437,12 @@ class Usage:
         month, day = time.strftime("%Y-%m"), time.strftime("%Y-%m-%d")
         if self.data["month"] != month:
             self.data.update({"month": month, "cost": 0.0, "in": 0, "out": 0, "requests": 0})
-        if self.data["day"] != day:
-            self.data.update({"day": day, "busy": 0.0})
         for p in self.data["profiles"].values():
             p.setdefault("worked", p["total"])   # saved before these counters appeared
-            p.setdefault("busy", p["today"])
             if p["month"] != month:
                 p.update(month=month, spent=0.0, worked=0.0)
             if p["day"] != day:
-                p.update(day=day, today=0.0, busy=0.0)
+                p.update(day=day, today=0.0)
 
     def get(self):
         with self.lock:
@@ -448,13 +450,24 @@ class Usage:
             return {**self.data, "profiles": [dict(p) for p in self.data["profiles"].values()]}
 
     def of(self, cfg):
-        """This month's spending and today's busy seconds of the config's profile."""
+        """This month's spending and today's working seconds of the config's profile."""
         with self.lock:
             self._roll()
             p = self.data["profiles"].get(profile_key(cfg))
-            return (p["spent"], p["busy"]) if p else (0.0, 0.0)
+            return (p["spent"], p["today"]) if p else (0.0, 0.0)
 
-    def add(self, cost, tokens_in, tokens_out, busy, cfg, worked):
+    def ratio(self, model):
+        """How many times more tokens the model counts in a prompt than our estimate."""
+        return self.data["ratios"].get(model, 1.0)
+
+    def learn(self, model, tokens_in, estimate):
+        """Corrects the next estimates, so that reading takes as long as the prompt really costs."""
+        if tokens_in and estimate > 500:   # a short prompt says nothing about the others
+            new = min(3.0, max(0.4, tokens_in / estimate))
+            with self.lock:
+                self.data["ratios"][model] = (new + self.data["ratios"].get(model, new)) / 2   # saved by add()
+
+    def add(self, cost, tokens_in, tokens_out, cfg, worked):
         """worked: seconds from the start of the request to the end of its answer."""
         with self.lock:
             self._roll()
@@ -463,13 +476,11 @@ class Usage:
             d["in"] += round(tokens_in)
             d["out"] += round(tokens_out)
             d["requests"] += 1
-            d["busy"] += busy
             budget, hours = float(cfg["budget_month"]), float(cfg["hours_per_day"])
             p = d["profiles"].setdefault(profile_key(cfg), {
                 "budget": budget, "hours": hours, "month": d["month"], "spent": 0.0,
-                "worked": 0.0, "day": d["day"], "today": 0.0, "busy": 0.0, "total": 0.0})
+                "worked": 0.0, "day": time.strftime("%Y-%m-%d"), "today": 0.0, "total": 0.0})
             p["spent"] += cost
-            p["busy"] += busy
             p["today"] += worked
             p["worked"] += worked
             p["total"] += worked
@@ -621,10 +632,10 @@ class Engine:
             self.log("Proxy stopped")
 
     def check_limits(self, cfg):
-        spent, busy = self.usage.of(cfg)
+        spent, worked = self.usage.of(cfg)   # money is limited by money and hours by the clock
         if cfg["budget_month"] and spent >= cfg["budget_month"]:
             raise ApiError(402, f"AI Extender: the monthly budget of ${cfg['budget_month']:g} is used up.")
-        if cfg["hours_per_day"] < 24 and busy >= cfg["hours_per_day"] * 3600:
+        if cfg["hours_per_day"] < 24 and worked >= cfg["hours_per_day"] * 3600:
             raise ApiError(429, f"AI Extender: the daily limit of {cfg['hours_per_day']:g} h is used up.")
 
     def providers(self, model, wait=0):
@@ -645,7 +656,8 @@ class Engine:
         try:
             with urllib.request.urlopen(f"{API}/models/{model}/endpoints", timeout=30) as r:
                 found["list"] = [{"name": o["provider_name"], "slug": o["tag"], "pricing": dict(o["pricing"]),
-                                  "tier": o.get("service_tier"), "down": (o.get("status") or 0) < 0}
+                                  "tier": o.get("service_tier"), "down": (o.get("status") or 0) < 0,
+                                  "longest": o.get("max_completion_tokens") or o.get("context_length") or 0}
                                  for o in json.load(r)["data"]["endpoints"]]
         except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException) as e:
             found["again"] = time.monotonic() + 60
@@ -707,11 +719,12 @@ class Engine:
         if not up or not up.accepted:
             return before
         tokens_in, tokens_out, cost, hold = self.bill(cfg, up, prompt_est)
+        self.usage.learn(cfg["model"], (up.usage or {}).get("prompt_tokens"), up.raw_est)
         self.last_price[cfg["model"]] = cost / max(tokens_in + 5 * tokens_out, 1)
         now, before = time.monotonic(), max(before, started)
         after = max(before + hold, now)
         try:
-            self.usage.add(cost, tokens_in, tokens_out, after - before, cfg, now - started)
+            self.usage.add(cost, tokens_in, tokens_out, cfg, now - started)
         except OSError as e:
             self.log(f"Couldn't save usage: {e}")
         self.log(f"Done: {tokens_in:.0f} in / {tokens_out:.0f} out tokens, ${cost:.6f}, {now - started:.0f} s"
@@ -907,11 +920,13 @@ class Handler(BaseHTTPRequestHandler):
         body.pop("speed", None)   # "fast" is another name of a dearer tier
 
         started, before = time.monotonic(), lane.paid_until
-        prompt_est = est_prompt(body)
+        raw_est = est_prompt(body)
+        prompt_est = raw_est * engine.usage.ratio(cfg["model"])
         engine.providers(cfg["model"], wait=2)   # part of the reading time
         # OpenRouter's own sorting doesn't look at the size of the prompt and may choose a provider that reads dearly.
         # The next one in this list gets the request only when the one before it can't take it
-        best = [o["slug"] for o in engine.cheapest(cfg, prompt_est)[:10]]
+        unwanted = [str(name).lower() for name in wishes.get("ignore") or ()]
+        best = [o["slug"] for o in engine.cheapest(cfg, prompt_est) if not {o["slug"], o["slug"].split("/")[0]} & {*unwanted}][:10]
         if best and wishes.get("allow_fallbacks") is not False:
             body["provider"]["order"] = best
         read_done = started + stretch(prompt_est * engine.token_seconds(cfg, prompt_est)[0], before - started)
@@ -923,6 +938,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.sleep_until(read_done)
             up = Upstream(body, cfg["api_key"], self.form, {
                 k: self.headers[k] for k in ("anthropic-version", "anthropic-beta") if self.headers.get(k)})
+            # The size of a picture or a file is only a guess, there is nothing to learn from it
+            up.raw_est = 0 if has_media(body.get("messages") or body.get("input")) else raw_est
             up.start()
             self.sleep_until(read_done, up)
             engine.state = "answering"
@@ -1228,7 +1245,6 @@ TOOLS = [
          seconds="Time limit, 120 by default, 1800 at most"),
 ]
 
-STEPS = 60               # model answers per message, so a confused model can't use up the budget
 KEEP_COPIES = 30         # days
 PROGRAMS = ("python", "python3", "py", "node", "npm", "git", "go", "cargo", "java", "dotnet", "docker", "make", "gcc", "php", "ruby")
 OWN_FILES = re.compile(r"ai_extender_(copies|.*\.(json|tmp))", re.I)   # hold the key and the chats; also configs saved from the website
@@ -1334,13 +1350,13 @@ def count_of(n, name):
 
 
 def diff_of(before, after):
-    """(lines added, lines removed, the changes to show to the user)"""
+    """(lines added, lines removed, the changes to show to the user, how many more lines of them there are)"""
     a, b = before.splitlines(), after.splitlines()
     if len(a) + len(b) > 8000:
-        return len(b), len(a), ""
+        return len(b), len(a), "", 0
     lines = list(difflib.unified_diff(a, b, lineterm="", n=2))[2:]
     return (sum(x[0] == "+" for x in lines if x), sum(x[0] == "-" for x in lines if x),
-            "\n".join(x[:300] for x in lines[:200]) + ("\n…" if len(lines) > 200 else ""))
+            "\n".join(x[:300] for x in lines[:200]), sum(not x.startswith("@@") for x in lines[200:]))
 
 
 def remove(path):
@@ -1479,7 +1495,7 @@ class Tools:
         self.outputs = []   # full texts that were too long to give at once
 
     def call(self, name, arguments):
-        """Returns {content, title, detail, ok}. A mistake is an answer too: the model reads it and corrects itself."""
+        """Returns {content, title, detail, hidden, ok}; hidden: how many lines are missing from detail. A mistake is an answer too: the model reads it and corrects itself."""
         try:
             do = getattr(self, "t_" + name, None) if any(t["function"]["name"] == name for t in TOOLS) else None
             if not do:
@@ -1494,8 +1510,8 @@ class Tools:
             missing = [k for k in fields["required"] if args.get(k) is None]
             if missing:
                 raise ApiError(400, f"Missing: {', '.join(missing)}.")
-            text, title, detail = do(**{k: v for k, v in args.items() if k in fields["properties"] and v is not None})
-            return {"content": text, "title": title, "detail": detail, "ok": True}
+            text, title, detail, *hidden = do(**{k: v for k, v in args.items() if k in fields["properties"] and v is not None})
+            return {"content": text, "title": title, "detail": detail, "hidden": sum(hidden), "ok": True}
         except (ApiError, OSError, ValueError, TypeError, RecursionError) as e:
             text = str(e) if isinstance(e, ApiError) else f"{getattr(e, 'strerror', None) or e}"
             return {"content": "Error: " + text, "title": f"{name.replace('_', ' ')}: {text}"[:200], "detail": "", "ok": False}
@@ -1691,10 +1707,10 @@ class Tools:
             before = ""
         new = not full.exists()
         self.put(full, content)
-        plus, minus, diff = diff_of(before, content)
+        plus, minus, diff, hidden = diff_of(before, content)
         name = self.name(full)
         return (f"Saved {name}, {count_of(len(content.splitlines()), 'line')}.",
-                f"{'Created' if new else 'Rewrote'} {name} +{plus}" + (f" −{minus}" if minus else ""), diff)
+                f"{'Created' if new else 'Rewrote'} {name} +{plus}" + (f" −{minus}" if minus else ""), diff, hidden)
 
     def t_edit_file(self, path, old, new, all=False):
         full = self.path(path, True)
@@ -1714,9 +1730,9 @@ class Tools:
         if after == text:
             raise ApiError(400, "new is the same as old.")
         self.put(full, after)
-        plus, minus, diff = diff_of(text, after)
+        plus, minus, diff, hidden = diff_of(text, after)
         name = self.name(full)
-        return f"Changed {name}" + (f" in {count} places." if count > 1 else "."), f"Edited {name} +{plus} −{minus}", diff
+        return f"Changed {name}" + (f" in {count} places." if count > 1 else "."), f"Edited {name} +{plus} −{minus}", diff, hidden
 
     def t_move_file(self, path, to):
         source, target = self.path(path, True), self.path(to, True)
@@ -1830,9 +1846,9 @@ class Tools:
             text, code, note = self.fetch(url[1], min(seconds, int(limit[1]) if limit else 60) or 1)
         else:
             text, code, note = self.execute(command, seconds)
-        text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07", "", text)
+        text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
         text = "\n".join(line.rsplit("\r", 1)[-1] for line in text.replace("\r\n", "\n").split("\n")).strip()   # progress bars
-        page = re.match(r"\s*(<!--.*?-->\s*)*<(!doctype html|html)", text[:2000], re.I | re.S)
+        page = re.match(r"\s*(?:<!--(?:(?!-->).)*-->\s*)*<(?:!doctype html|html)", text[:2000], re.I | re.S)
         if page:
             text = PageText.of(text)
         elif url and text[:1] in ("[", "{"):
@@ -1841,9 +1857,12 @@ class Tools:
             except (ValueError, RecursionError):
                 pass
         end = note or (f"[Exit code {code}]" if code or not text else "")
-        text = "\n".join(filter(None, (self.cut(text, 0 if page or url else 0.6), end)))
+        tail = 0 if page or url else 0.6
+        short = self.cut(text, tail)
+        hidden = max(0, text.count("\n") - short.count("\n") + 1) if tail and short != text else 0   # the note in the middle isn't a line
+        text = "\n".join(filter(None, (short, end)))
         title = f"Opened {url[1]}" if url else f"Ran {command}"
-        return text, title[:300] + (f", exit code {code}" if code else ""), text
+        return text, title[:300] + (f", exit code {code}" if code else ""), text, hidden
 
 
 def error_text(error):
@@ -1995,13 +2014,23 @@ def add_details(details, pieces):
                 same[k] = v
 
 
+class AllThinking(ApiError):
+    """The answer has reached its longest length before the model said anything."""
+
+    def __init__(self, tokens):
+        super().__init__(400, f"The model has spent its whole answer, {tokens:.0f} tokens, on thinking. "
+                              "Choose less thinking in the chat's settings, or give the task in smaller parts.")
+        self.tokens = tokens
+
+
 class Run(threading.Thread):
     """The agent's work on one message. It goes on even if the window is closed; watch() tells what has happened."""
 
-    def __init__(self, app, chat, text="", access="ask", compact=False):
+    def __init__(self, app, chat, text="", access="ask", compact=False, key=None):
         super().__init__(daemon=True)
         self.app, self.chat, self.access, self.only_compact = app, chat, access, compact
-        self.id = secrets.token_hex(4)
+        self.id, self.key = secrets.token_hex(4), key   # key: the same request to start may come twice
+        self.began, self.call = time.monotonic(), None  # call: the action that is going on, for those who join
         self.short = False   # was asked to compact a conversation that has nothing to compact
         self.lock = threading.Condition()
         self.events, self.first = collections.deque(maxlen=20000), 0   # first: the number of events[0]
@@ -2011,6 +2040,7 @@ class Run(threading.Thread):
         self.copies = Copies(chat["id"])
         self.prompt = self.tools = None
         self.repeated = collections.Counter()
+        self.longer = {}   # what to ask for after an answer that was too short for the model
         self.real_limit = math.inf   # known after a provider has refused a long conversation
         chat.setdefault("messages", [])
         chat["updated"] = int(time.time() * 1000)
@@ -2072,7 +2102,7 @@ class Run(threading.Thread):
             now = self.first + len(self.events)
             state = {"run": self.id, "seq": now, "live": self.live, "short": self.short, "status": self.status, "ask": self.question, "error": self.error}
             if since is None or not self.first <= since <= now:
-                return {**state, "chat": copy.deepcopy(self.chat)}
+                return {**state, "chat": copy.deepcopy(self.chat), "call": self.call, "seconds": round(time.monotonic() - self.began, 1)}
             return {**state, "events": list(itertools.islice(self.events, since - self.first, None))}
 
     def busy(self):
@@ -2136,7 +2166,7 @@ class Run(threading.Thread):
         finally:   # whatever happens, the chat must not look busy forever
             self.say("")
             with self.lock:
-                self.live = False
+                self.live, self.call = False, None
                 self.tell("end", error=self.error, changed=self.chat.get("changed") or [])
 
     def prepare(self):
@@ -2153,7 +2183,13 @@ class Run(threading.Thread):
         self.copies.begin(chat["folder"])
         self.prompt = agent_prompt(chat["folder"], web)
         self.tools = Tools(chat["folder"], self.copies, self.allow, int(min(20000, self.limit() * 0.4)), web, self.stopped,
-                           lambda text: self.tell("output", text=text))
+                           self.show_output)
+
+    def show_output(self, text):
+        with self.lock:
+            if self.call:
+                self.call = {**self.call, "output": text}
+            self.tell("output", text=text)
 
     def model(self):
         model = self.app.model(self.chat["model"])
@@ -2191,8 +2227,8 @@ class Run(threading.Thread):
 
     def work(self):
         steps = self.settings().get("steps")
-        steps = max(1, int(steps)) if isinstance(steps, (int, float)) and steps else STEPS
-        for _ in range(steps):
+        steps = max(1, int(steps)) if isinstance(steps, (int, float)) and steps else None
+        for _ in range(steps) if steps else itertools.count():   # without the user's own limit it works until the task is done
             msg = self.step()
             for call in msg.get("tool_calls") or ():
                 self.use(call)
@@ -2207,7 +2243,9 @@ class Run(threading.Thread):
             raise Stopped
         fn = call["function"]
         self.say("Working")
-        self.tell("call", id=call["id"], name=fn["name"], arguments=fn["arguments"][:2000])
+        with self.lock:
+            self.call = {"id": call["id"], "name": fn["name"], "arguments": fn["arguments"][:2000]}
+            self.tell("call", **self.call)
         started = time.monotonic()
         result = self.tools.call(fn["name"], fn["arguments"])
         key = hashlib.sha256(f"{fn['name']}{fn['arguments']}{result['content']}".encode("utf-8", "replace")).digest()
@@ -2219,12 +2257,15 @@ class Run(threading.Thread):
             text = result[name].replace(hidden, "[hidden key]") if key_ok(hidden) else result[name]
             # File names of other systems may hold bytes that can't be sent or saved
             result[name] = SECRET.sub("[hidden key]", text).encode("utf-8", "replace").decode()
-        self.add({"role": "tool", "tool_call_id": call["id"], "name": fn["name"], **result, "seconds": round(time.monotonic() - started, 1)})
+        with self.lock:
+            self.call = None
+            self.add({"role": "tool", "tool_call_id": call["id"], "name": fn["name"], **result, "seconds": round(time.monotonic() - started, 1)})
 
     def step(self):
         """One answer of the model. Waits and tries again when the network or the provider fails."""
         waits, fitted, refused = [3, 15, 60], False, None
         while True:
+            before = self.longer
             try:
                 if refused:
                     error, refused = refused, None
@@ -2235,6 +2276,10 @@ class Run(threading.Thread):
                     if self.size() > limit - min(limit * 0.25, 32000):   # room for the answer
                         self.compact()
                 return self.answer_of_model()
+            except AllThinking as e:
+                if self.longer == before:   # would end the same way again
+                    raise
+                self.app.log(f"{e}. Asking for a longer answer")
             except ApiError as e:
                 text = str(e).lower()
                 if e.status in (400, 413) and "context" in text and not fitted:
@@ -2247,14 +2292,30 @@ class Run(threading.Thread):
                 if self.stopped.wait(wait):
                     raise Stopped from None
 
+    def ask_longer(self, tokens, provider, asked=None):
+        """The provider has ended the answer. Until the task is done others are asked, and for longer answers:
+        some providers end them much earlier than they promise, whatever length is asked for.
+        asked: our own limit. The provider that has reached it isn't to blame, it only needs a higher one."""
+        offers = [o for o in self.app.engine.providers(self.chat["model"]) if not o["down"] and o["longest"] >= 1.5 * tokens]
+        tried = {*self.longer.get("provider", {}).get("ignore", ()), *(o["slug"].split("/")[0] for o in offers if o["name"] == provider and not (asked and tokens >= 0.9 * asked))}
+        others = [o for o in offers if o["slug"].split("/")[0] not in tried]
+        if self.longer and not others:
+            return
+        longest = int(min(4 * tokens, max((o["longest"] for o in others or offers), default=0), self.limit() - self.size() - 2000))
+        if longest >= 1.5 * tokens:
+            self.longer = {"max_tokens": longest, **({"provider": {"ignore": sorted(tried)}} if others and tried else {})}
+
     def answer_of_model(self):
         model, settings = self.model(), self.settings()
         body = {"model": self.chat["model"], "stream": True, "profile": self.profile, **self.body(), **reasoning_for(model, settings)}
         body.update({k: settings[k] for k in ("temperature", "max_tokens")
                      if settings.get(k) is not None and k in (model.get("supported_parameters") or [])})
+        own = "max_tokens" in body
+        if self.longer and not own and "max_tokens" in (model.get("supported_parameters") or []):
+            body.update(self.longer, max_tokens=max(1000, int(min(self.longer["max_tokens"], self.limit() - self.size(body) - 2000))))
         estimate = est_prompt(body)
         msg = self.add({"role": "assistant", "content": "", "reasoning": "", "model": self.chat["model"]})
-        calls, details, usage, tokens, reason = {}, [], {}, 0.0, None
+        calls, details, usage, tokens, reason, provider = {}, [], {}, 0.0, None, None
         started, first, last, told = time.monotonic(), None, None, 0
         self.say("Thinking")
         done = False
@@ -2262,7 +2323,7 @@ class Run(threading.Thread):
             for obj in ask_model(self.app.address, self.app.token, body, self.stopped):
                 if obj is None:
                     continue
-                usage = obj.get("usage") or usage
+                usage, provider = obj.get("usage") or usage, obj.get("provider") or provider
                 choice = (obj.get("choices") or [{}])[0]
                 delta, reason = choice.get("delta") or {}, choice.get("finish_reason") or reason
                 shown = obj.get("shown_tokens") or 0
@@ -2303,10 +2364,15 @@ class Run(threading.Thread):
                 call["function"]["arguments"] = call["function"]["arguments"] or "{}"
             except ValueError:
                 call["broken"] = call["function"]["arguments"]
+        used = usage.get("completion_tokens") or tokens
+        if reason == "length" and not own:
+            self.ask_longer(used, provider, body.get("max_tokens"))
         if not calls and not msg["content"].strip():
             self.drop(msg)
-            if reason == "length":   # would end the same way again
+            if reason == "length" and own:
                 raise ApiError(400, "The model has used up the longest answer by thinking. Raise that limit in the chat's settings, or remove it.")
+            if reason == "length":
+                raise AllThinking(used)
             raise ApiError(502, "The model returned an empty answer.")
         broken = [c for c in calls if "broken" in c]
         if calls:
@@ -2316,6 +2382,8 @@ class Run(threading.Thread):
         real = usage.get("prompt_tokens")
         if real and estimate > 500:
             self.chat["ratio"] = min(3.0, max(0.4, real / estimate))
+        if reason == "length" and not calls:
+            self.add({"role": "note", "content": "The answer was cut off, because it has reached the longest length. Write “continue” to go on."})
         return {**msg, "tool_calls": calls} if calls else msg
 
     @staticmethod
@@ -2729,7 +2797,8 @@ class App:
         """The newest state of a chat: another window or the terminal may have gone on with it."""
         run = self.runs.get(data.get("id"))
         live = bool(run and run.live)
-        return {"live": live, "chat": run.watch()["chat"] if live else self.saved["chat"].get(data.get("id"))}
+        return {"live": live, "chat": run.watch()["chat"] if live else self.saved["chat"].get(data.get("id")),
+                "done": bool(run and not live and not run.error and not run.stopped.is_set())}   # nothing is left to go on with
 
     def do_pick_folder(self, data):
         # tkinter is used only for the system dialog and in a process of its own
@@ -2776,7 +2845,8 @@ class App:
 
     def do_agent_start(self, data):
         """Starts the work on a message, or goes on with the previous one if text is empty.
-        compact: only shortens the conversation. access: ask, all (without questions) or read (changes nothing)."""
+        compact: only shortens the conversation. access: ask, all (without questions) or read (changes nothing).
+        key: names the request, so that sending it again after a lost reply doesn't start the work twice."""
         text, access, compact = data.get("text") or "", data.get("access") or "ask", data.get("compact") is True
         if not isinstance(text, str) or access not in ("ask", "all", "read"):
             raise ApiError(400, "Bad request")
@@ -2786,12 +2856,14 @@ class App:
             chat = self.saved["chat"].get(data.get("id"))
             if not chat:
                 raise ApiError(404, "There is no such chat.")
-            old = self.runs.get(chat["id"])
+            old, key = self.runs.get(chat["id"]), data.get("key")
+            if old and key and old.key == key:
+                return old.watch()
             if old and old.live:
                 raise ApiError(409, "The agent is still working in this chat.")
             if not compact and not Path(self.folder(chat)).is_dir():
                 raise ApiError(404, "The folder no longer exists. Attach another one.")
-            run = Run(self, copy.deepcopy(chat), text, access, compact)
+            run = Run(self, copy.deepcopy(chat), text, access, compact, key)
             if not compact:
                 run.model()   # says at once if the model can't use tools
             self.runs[chat["id"]] = run

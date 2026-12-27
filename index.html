@@ -185,16 +185,18 @@ body.chatting > :not(#chat, dialog, script) { display: none; }
 #side .s { background: var(--bg); }
 #side .s:hover { background: var(--line); }
 #list { flex: 1; overflow-y: auto; min-height: 0; }
-#list h3 { display: flex; align-items: center; gap: 8px; font-size: 14px; margin: 16px 6px 4px; }
-#list h3 span { flex: 1; }
-#list h3 small { display: block; font-weight: 400; color: var(--muted); }
+#profile { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 0; padding: 9px 14px 9px 12px; border-radius: 12px; background: var(--bg); color: inherit; font-size: 15px; line-height: 1.35; text-align: left; }
+#profile:hover { background: var(--line); }
+#profile span { flex: 1; } #profile small { display: block; font-weight: 400; font-size: 13px; color: var(--muted); }
+#profile::after { content: ""; flex: none; width: 8px; height: 8px; margin-top: -4px; border: solid var(--muted); border-width: 0 2px 2px 0; rotate: 45deg; }
+#list p { margin: 8px 10px; font-size: 14px; color: var(--muted); }
 #list div { display: flex; align-items: center; border-radius: 10px; }
 #list div:hover { background: var(--line); }
 #list div.on { background: var(--pick); }
 #side #list button { background: none; color: inherit; min-height: 0; font-size: 14px; font-weight: 500; }
 #side #list div button:first-child { flex: 1; text-align: left; padding: 8px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#side #list div button:last-child, #side #list h3 button { padding: 6px 10px; color: var(--muted); font-size: 16px; }
-.usage { margin: 6px 6px 10px; display: grid; gap: 8px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+#side #list div button:last-child { padding: 6px 10px; color: var(--muted); font-size: 16px; }
+.usage { list-style: none; padding: 0; margin: 4px 6px 8px; display: grid; gap: 8px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .usage span { display: block; } .usage b { color: var(--ink); font-weight: 600; }
 .usage progress { appearance: none; display: block; width: 100%; height: 6px; margin-top: 4px; border: 0; border-radius: 3px; overflow: hidden; background: var(--line); }
 .usage ::-webkit-progress-bar { background: var(--line); } .usage ::-webkit-progress-value { background: var(--link); border-radius: 3px; }
@@ -205,6 +207,23 @@ body.chatting > :not(#chat, dialog, script) { display: none; }
 #with { flex: 0 1 auto; min-width: min(240px, 100%); margin-right: auto; display: flex; gap: 12px; align-items: center; font-weight: 600; line-height: 1.3; text-align: left; background: none; color: inherit; padding: 4px 10px 4px 4px; }
 #with:hover { background: var(--soft); }
 #with::after { content: ""; flex: none; width: 8px; height: 8px; margin: -4px 4px 0; border: solid var(--muted); border-width: 0 2px 2px 0; rotate: 45deg; }
+#profiles { width: min(640px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); }
+#profiles > div { display: flex; flex-direction: column; gap: 16px; max-height: calc(100dvh - 32px); padding: 24px; }
+#profiles p { margin: -8px 0 0; color: var(--muted); }
+#profileRows { list-style: none; margin: 0; padding: 0; display: grid; grid-auto-rows: max-content; gap: 10px; flex: 0 1 auto; min-height: 120px; overflow-y: auto; }
+#profileRows > li { border-radius: 14px; background: var(--soft); overflow: hidden; }
+#profileRows > li:has([aria-current]) { background: var(--pick); }
+#profileRows button { display: flex; flex-wrap: wrap; gap: 0 12px; justify-content: space-between; align-items: baseline; width: 100%; min-height: 0; padding: 13px 16px 9px; border-radius: 0; background: none; color: inherit; text-align: left; font-weight: 400; }
+#profileRows > li:hover { box-shadow: inset 0 0 0 1px var(--link); }
+#profileRows button::after { content: ""; position: absolute; inset: 0; } #profileRows > li { position: relative; }
+#profileRows button:focus-visible { outline: none; } #profileRows button:focus-visible::after { outline: 3px solid var(--link); outline-offset: -3px; border-radius: 14px; }
+#profileRows small { color: var(--muted); font-size: 14px; }
+#profileRows .usage { margin: 0; padding: 0 16px 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 20px; }
+#addProfile { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px 12px; align-items: end; border-top: 1px solid var(--line); padding-top: 16px; }
+#addProfile label { display: grid; gap: 5px; font-size: 14px; color: var(--muted); }
+#addProfile input { font: inherit; font-size: 16px; color: var(--ink); background: var(--soft); border: 1px solid var(--line); border-radius: 10px; height: 44px; padding: 0 12px; width: 100%; }
+#addProfile small { grid-column: 1 / -1; color: var(--muted); }
+@media (max-width: 480px) { #profileRows .usage { grid-template-columns: minmax(0, 1fr); } #addProfile { grid-template-columns: 1fr 1fr; } #addProfile button { grid-column: 1 / -1; } }
 #picker { width: min(760px, calc(100vw - 32px)); height: min(720px, calc(100dvh - 32px)); }
 #picker > form { display: flex; flex-direction: column; gap: 14px; height: 100%; padding: 24px; }
 #picker p { margin: 4px 0 0; color: var(--muted); }
@@ -410,6 +429,8 @@ code, pre { font-family: Consolas, ui-monospace, monospace; }
 <div id="chat" hidden>
   <aside id="side">
     <button id="home" class="s" type="button">All models</button>
+    <button id="profile" type="button" title="Change the profile" aria-haspopup="dialog"></button>
+    <ul id="limits" class="usage limits"></ul>
     <button id="fresh" class="s" type="button">New chat</button>
     <nav id="list" aria-label="Chats"></nav>
   </aside>
@@ -451,6 +472,21 @@ code, pre { font-family: Consolas, ui-monospace, monospace; }
     </div>
   </aside>
 </div>
+
+<dialog id="profiles" aria-labelledby="profilesTitle">
+  <div>
+    <h2 id="profilesTitle">Profiles</h2>
+    <p>A profile is a monthly budget and working hours. Each has its own limits and its own chats.</p>
+    <ul id="profileRows"></ul>
+    <form id="addProfile">
+      <label>Dollars a month<input id="newBudget" type="number" min="0" max="1000000" step="any" required></label>
+      <label>Hours a day<input id="newHours" type="number" min="0.1" max="24" step="any" required></label>
+      <button class="blue">New profile</button>
+      <small>0 dollars means no monthly limit.</small>
+    </form>
+    <div class="btns"><button id="closeProfiles" class="plain" type="button">Close</button></div>
+  </div>
+</dialog>
 
 <dialog id="picker" aria-labelledby="pickerTitle">
   <form method="dialog">
@@ -808,17 +844,17 @@ for (const b of document.querySelectorAll(".theme")) b.onclick = () => {
 /* ── Profiles: one per budget and hours ── */
 function profileFor(budget, hours) {
   const id = `${budget}-${hours}`;
-  return profiles[id] ??= { id, budget, hours, paidUntil: 0, month: "", spent: 0, day: "", busy: 0 };
+  return profiles[id] ??= { id, budget, hours, paidUntil: 0, month: "", spent: 0, day: "" };
 }
-/* Resets the counters when a new month or day starts. busy guards the daily limit,
-   today, worked (this month) and total are the time from sending a message to the end of its answer */
+/* Resets the counters when a new month or day starts.
+   today, worked (this month) and total are the time from sending a message to the end of its answer. today guards the daily limit */
 function roll(p) {
   const d = new Date(), month = `${d.getFullYear()}-${d.getMonth() + 1}`, day = `${month}-${d.getDate()}`;
-  p.today ??= p.busy;   // profiles saved before these counters appeared
-  p.total ??= p.busy;
+  p.today ??= p.busy || 0;   // profiles saved before these counters appeared
+  p.total ??= p.busy || 0;
   p.worked ??= p.total;
   if (p.month !== month) Object.assign(p, { month, spent: 0, worked: 0 });
-  if (p.day !== day) Object.assign(p, { day, busy: 0, today: 0 });
+  if (p.day !== day) Object.assign(p, { day, today: 0 });
   return p;
 }
 const profileName = p => p.budget ? `$${fmt(p.budget, 7)} a month` : "No limit";
@@ -883,7 +919,7 @@ function newChat(p, model, folder) {
   const like = Object.values(chats).filter(c => c.model === model && !c.once).sort((a, b) => b.updated - a.updated)[0];
   // An untouched chat isn't saved, so opening the page twice leaves no empty records
   showChat({ id: crypto.randomUUID?.() || Date.now() + "-" + Math.random(), profile: p.id, model, title: "New chat", updated: Date.now(),
-    messages: [], settings: { ...like?.settings }, cost: 0, folder: folder || "", mode: LOCAL && chat?.mode || "chat" });
+    messages: [], settings: { ...like?.settings }, ratio: like?.ratio, cost: 0, folder: folder || "", mode: LOCAL && chat?.mode || "chat" });
 }
 function showChat(c) {
   chat = c;
@@ -970,7 +1006,7 @@ function usageOf(p) {
   return { ...u, today: u.today + live, worked: u.worked + live, total: u.total + live };
 }
 function drawUsage(p, list) {
-  const u = usageOf(p);
+  const u = usageOf(p), short = list.classList.contains("limits");   // the side panel shows only what stops the work
   const bar = (title, used, most, text, limit) => {
     const line = el("progress"), row = el("li", most && used >= most * .9 ? "full" : "", el("span", "", title), el("b", "", text(used)), most ? ` of ${limit}` : "", line);
     line.max = most || 1;
@@ -978,35 +1014,73 @@ function drawUsage(p, list) {
     line.setAttribute("aria-label", title);
     return row;
   };
-  list.replaceChildren(bar("Spent this month", u.spent, p.budget, x => "$" + fmt(x), "$" + fmt(p.budget, 7)),
-    bar("Worked today", u.today, p.hours * 3600, clock, fmt(p.hours, 7) + " h"), bar("Worked this month", u.worked, monthSeconds(p), clock, fmt(DAYS * p.hours, 7) + " h"),
-    el("li", "", "Worked in total: ", el("b", "", clock(u.total))));
+  list.replaceChildren(bar("Spent this month", u.spent, p.budget, x => "$" + fmt(x), "$" + fmt(p.budget, 7)), bar("Worked today", u.today, p.hours * 3600, clock, fmt(p.hours, 7) + " h"),
+    ...short ? [] : [el("li", "", "Worked this month: ", el("b", "", clock(u.worked)), ` of ${fmt(DAYS * p.hours, 7)} h`), el("li", "", "Worked in total: ", el("b", "", clock(u.total)))]);
 }
 function drawAllUsage() {
-  for (const list of document.querySelectorAll("#list .usage")) drawUsage(profiles[list.dataset.id], list);
+  for (const list of document.querySelectorAll(".usage")) drawUsage(profiles[list.dataset.id], list);
 }
 setInterval(() => { if (job) drawAllUsage(); }, 1000);
-function drawList() {
-  const all = Object.values(chats).sort((a, b) => b.updated - a.updated);
-  const shown = Object.values(profiles).filter(p => p.id === chat?.profile || all.some(c => c.profile === p.id));
-  const latest = p => p.id === chat?.profile ? Infinity : all.find(c => c.profile === p.id).updated;
-  $("list").replaceChildren(...shown.sort((a, b) => latest(b) - latest(a)).flatMap(p => {
-    const mine = all.filter(c => c.profile === p.id);
-    const add = button("+", () => newChat(p, (mine[0] || chat).model, mine[0]?.folder));
-    add.title = "New chat in this profile";
-    const usage = el("ul", "usage");
-    usage.dataset.id = p.id;
-    drawUsage(p, usage);
-    return [el("h3", "", el("span", "", profileName(p), el("small", "", `${fmt(p.hours)} h a day`)), add), usage, ...mine.map(c => {
-      const drop = button("✕", () => dropChat(c));
-      drop.setAttribute("aria-label", "Delete chat");
-      const open = button(c.title, () => showChat(c));
-      open.title = `${c.title}\n${c.model}`;
-      return el("div", c === chat ? "on" : "", open, drop);
-    })];
-  }));
-  $("saved").hidden = !all.length;
+function usageList(p, cls) {
+  const list = el("ul", cls);
+  list.dataset.id = p.id;
+  drawUsage(p, list);
+  return list;
 }
+const byTime = () => Object.values(chats).sort((a, b) => b.updated - a.updated);
+const chatsOf = p => byTime().filter(c => c.profile === p.id);
+/* The side panel belongs to one profile: its limits and its chats. The others are in the list of profiles */
+function drawList() {
+  const p = profiles[chat?.profile], all = Object.keys(chats).length;
+  $("saved").hidden = !all;
+  if (!p) return;
+  const mine = chatsOf(p);
+  $("profile").replaceChildren(el("span", "", profileName(p), el("small", "", `${fmt(p.hours)} h a day`)));
+  $("limits").dataset.id = p.id;
+  drawUsage(p, $("limits"));
+  $("list").replaceChildren(...mine.map(c => {
+    const drop = button("✕", () => dropChat(c));
+    drop.setAttribute("aria-label", "Delete chat");
+    const open = button(c.title, () => showChat(c));
+    open.title = `${c.title}\n${c.model}`;
+    return el("div", c === chat ? "on" : "", open, drop);
+  }));
+  if (!mine.length) $("list").append(el("p", "", "No chats in this profile yet."));
+  if ($("profiles").open) drawProfiles();
+}
+
+/* ── Choosing a profile ── */
+function drawProfiles() {
+  const last = p => p.id === chat.profile ? Infinity : chatsOf(p)[0]?.updated || 0, used = p => { const u = usageOf(p); return u.spent || u.total; };
+  const shown = Object.values(profiles).filter(p => p.id === chat.profile || p.added || chatsOf(p).length || used(p)).sort((a, b) => last(b) - last(a));
+  $("profileRows").replaceChildren(...shown.map(p => {
+    const count = chatsOf(p).length, now = p.id === chat.profile, name = `${profileName(p)}, ${fmt(p.hours)} h a day`;
+    const open = button("", () => openProfile(p), "");
+    open.append(el("b", "", name), el("small", "", [now ? "Open now" : "", count === 1 ? "1 chat" : `${count || "No"} chats`, job?.profile === p ? "answering" : ""].filter(Boolean).join(" · ")));
+    if (now) open.setAttribute("aria-current", "true");
+    return el("li", "", open, usageList(p, "usage"));
+  }));
+}
+function openProfile(p) {
+  $("profiles").close();
+  if (p.id === chat.profile) return;
+  const [last] = chatsOf(p);
+  last ? showChat(last) : newChat(p, chat.model, chat.folder);
+}
+$("profile").onclick = () => {
+  $("newBudget").value = profiles[chat.profile].budget;
+  $("newHours").value = profiles[chat.profile].hours;
+  drawProfiles();
+  $("profiles").showModal();
+};
+$("addProfile").onsubmit = e => {
+  e.preventDefault();
+  const p = profileFor(Number($("newBudget").value), Number($("newHours").value));
+  p.added = true;   // stays in the list without chats too
+  save("profile", p);
+  openProfile(p);
+};
+$("closeProfiles").onclick = () => $("profiles").close();
 async function dropChat(c) {
   if (!confirm(`Delete the chat “${c.title}”? This can't be undone.`)) return;
   if (job?.chat === c) job.abort.abort();
@@ -1014,7 +1088,7 @@ async function dropChat(c) {
   await store.drop("chat", c.id);
   if (c === chat) newChat(profiles[c.profile], c.model, c.folder); else drawList();
 }
-$("saved").onclick = () => showChat(Object.values(chats).sort((a, b) => b.updated - a.updated)[0]);
+$("saved").onclick = () => showChat(byTime()[0]);
 $("fresh").onclick = () => newChat(profiles[chat.profile], chat.model, chat.folder);
 $("menu").onclick = () => $("side").classList.toggle("open");
 $("main").addEventListener("click", e => { if (e.target !== $("menu")) $("side").classList.remove("open"); });
@@ -1620,7 +1694,7 @@ const inTurn = (p, signal, work) => navigator.locks ? navigator.locks.request("a
 function checkLimits(p) {
   roll(p);
   if (p.budget && p.spent >= p.budget) throw new Error(`The $${fmt(p.budget, 7)} budget for this month is used up.`);
-  if (p.hours < 24 && p.busy >= p.hours * 3600) throw new Error(`Today's ${fmt(p.hours)} working hours are used up.`);
+  if (p.hours < 24 && p.today >= p.hours * 3600) throw new Error(`Today's ${fmt(p.hours)} working hours are used up.`);
 }
 /* The budget is kept only by the speeds, nothing ever pauses for it. Being 5 minutes ahead of the budget halves the speed.
    How long the work takes then, in ms: the longer it is, the more of the difference it makes up for, but never more than there is */
@@ -1679,7 +1753,6 @@ function settle(p, r, c, inbox, prompt, started, begun) {
   roll(p);
   p.paidUntil = after;
   p.spent += cost;
-  p.busy += (after - before) / 1000;
   p.today += (Date.now() - begun) / 1000;
   p.worked += (Date.now() - begun) / 1000;
   p.total += (Date.now() - begun) / 1000;
@@ -1712,7 +1785,7 @@ async function send(text) {
   if (LOCAL) body.profile = { budget: p.budget, hours: p.hours };   // the program keeps the chat to its own budget
   else body.provider = { sort: "price" };
   for (const name of ["temperature", "max_tokens"]) if (c.settings[name] !== undefined && r.params.includes(name)) body[name] = c.settings[name];
-  const prompt = body.messages.reduce((n, m) => n + estTokens(m.content) + 4, 0);
+  const estimate = body.messages.reduce((n, m) => n + estTokens(m.content) + 4, 0), prompt = estimate * (c.ratio || 1);
 
   const work = async () => {
     mine.begun = Date.now();
@@ -1781,7 +1854,12 @@ async function send(text) {
       }
       if (inbox.error) throw inbox.error;
       if (!msg.content) throw new Error("The model returned an empty answer");
-    } finally { settle(p, r, c, inbox, prompt, started, mine.begun); mine.begun = 0; }
+    } finally {
+      settle(p, r, c, inbox, prompt, started, mine.begun);
+      mine.begun = 0;
+      // The next estimates are corrected by what the model has really counted, so that reading takes as long as the prompt costs
+      if (!LOCAL && inbox.usage?.prompt_tokens && estimate > 500) c.ratio = Math.min(3, Math.max(.4, inbox.usage.prompt_tokens / estimate));
+    }
   };
   try { await (LOCAL ? work() : inTurn(p, signal, work)); } catch (err) { error = err; }
   clearInterval(ticker);
@@ -1906,7 +1984,7 @@ async function submitLocal(text) {
   } catch (err) { return fail(err); } finally { checking = false; }
   if (job || chat !== c) return;
   if (agentMode()) return startAgent(text);
-  $("text").value = "";
+  if ($("text").value.trim() === text) $("text").value = "";
   document.querySelectorAll("#talk > .bad").forEach(b => b.remove());
   c.messages.length && isFull(c, text) ? sendCompacted(text) : send(text);
 }
@@ -1949,41 +2027,81 @@ async function startAgent(text) {
   }
   if (!c.folder && !await pickFolder()) return fail(new Error("The agent needs a folder to work in."));
   if (job || chat !== c) return;
-  $("text").value = "";
+  if ($("text").value.trim() === text) $("text").value = "";
   document.querySelectorAll("#talk > .bad").forEach(b => b.remove());
   $("empty")?.remove();
   if (!chats[c.id]) c.updated = Date.now();
   chats[c.id] = c;
-  if (!await runAgent(c, { text }) && chat === c && !$("text").value && !c.messages.some(m => m.content === text)) $("text").value = text;   // it didn't even start
+  const start = { text };
+  await runAgent(c, start);
+  if (!start.accepted && chat === c && !$("text").value) $("text").value = text;   // it didn't even start
+}
+/* “Try again”: sends the message that wasn't accepted, joins the work if it goes on, or goes on with it */
+async function goOn(c, unsent, box) {
+  if (job || chat !== c) return;
+  if (unsent) return submitLocal(unsent);
+  const buttons = box.querySelectorAll("button"), lock = on => buttons.forEach(b => { b.disabled = on; });
+  lock(true);
+  try {
+    const { done } = await api("chat", { id: c.id });
+    if (!await renew(c)) return box.remove();
+    box.remove();
+    if (!done && !job && chat === c) runAgent(c, { text: "" });   // done: it has finished meanwhile, and now it is shown
+  } catch (err) { lock(false); fail(err); }
 }
 /* Starts the work, or joins the one that is going on, and shows it to the end. Returns whether it has finished well */
 async function runAgent(c, start) {
-  const mine = job = { chat: c, agent: true, abort: { abort: () => { mine.stopped = true; api("agent_stop", { id: c.id }).catch(fail); } }, profile: profiles[c.profile], begun: 0,
+  const mine = job = { chat: c, agent: true, abort: { abort: () => { mine.stopped = true; if (mine.run) tellStop().catch(() => {}); } }, profile: profiles[c.profile], begun: 0,
     msg: null, node: null, meter: speedMeter(), line: "", ask: null, call: null, output: "", from: Date.now() };
   let error = "", seq = 0, live = true;
+  if (start) start.accepted = false;
+  /* One lost request must not part the window from the work, which goes on in the program */
+  const tellStop = async () => { await api("agent_stop", { id: c.id }); mine.told = true; };
+  const insist = async (path, data) => {
+    for (let lost = 0; ; lost++) {
+      try {
+        if (mine.run && mine.stopped && !mine.told) await tellStop();   // the first try got lost, or the work had just started
+        return await api(path, { id: c.id, ...data });
+      } catch (err) {
+        if (err.status || lost === 20) throw err;
+        mine.line = "Reconnecting";
+        drawInfo();
+        await new Promise(ok => setTimeout(ok, 500));
+      }
+    }
+  };
+  const look = data => insist("agent_watch", data);
   drawSend();
   try {
     if (start) await store.put("chat", (await api("chat", { id: c.id })).chat ? { ...c, messages: undefined } : c);   // whole if it was deleted in another window
-    let state = await api(start ? "agent_start" : "agent_watch", { id: c.id, ...start });
+    let state = await (start ? insist("agent_start", { ...start, key: Date.now() + "-" + Math.random() }).catch(err => {
+      if (err.status !== 409 || start.text !== "") throw err;
+      return look();   // “Try again” while the agent is still working: join it
+    }) : look());
+    if (start) start.accepted = true;
     drawList();
     for (;;) {
       seq = state.seq;
-      if (state.chat) takeChat(c, state.chat); else applyEvents(c, state.events);
+      mine.run = state.run;
+      if (state.chat) {   // what is going on now has begun before we looked
+        takeChat(c, state.chat);
+        Object.assign(mine, { call: state.call, output: state.call?.output || "", from: Date.now() - state.seconds * 1000 });
+      } else applyEvents(c, state.events);
       live = state.live;
       if (!live) { error = state.short && start?.toSend ? "" : state.error; break; }   // nothing to compact: then the message itself is long
       mine.ask = state.ask;
       mine.line = state.ask ? "Waiting for your answer" : [state.status || "Working", state.pace, clock((Date.now() - mine.from) / 1000)].filter(Boolean).join(" · ");
       if (chat === c) follow(drawAgent);
       drawInfo();
-      state = await api("agent_watch", { id: c.id, since: seq, run: state.run });
+      state = await look({ since: seq, run: state.run });
     }
-    takeChat(c, (await api("agent_watch", { id: c.id })).chat);
+    takeChat(c, (await look()).chat);
   } catch (err) { if (chats[c.id]) error = err.message; }
   job = null;
   await refreshApp();
   if (chat === c) follow(() => {
     drawAgent();
-    if (error) $("talk").append(el("div", "bad", error, " ", ...start?.compact || !c.messages.length ? [] : [button("Try again", e => { e.target.parentNode.remove(); if (!job) runAgent(c, { text: "" }); })]));
+    if (error) $("talk").append(el("div", "bad", error, " ", ...start?.compact || !c.messages.length ? [] : [button("Try again", e => goOn(c, start?.accepted === false ? start.text : "", e.target.parentNode))]));
     drawTree();
   });
   drawSend();
@@ -2068,7 +2186,11 @@ function drawAgent() {
   if (!ask) return box?.remove();
   if (box?.dataset.id === ask.id) return;
   box?.remove();
-  const { id } = job.chat, say = answer => async () => { box.querySelectorAll("button").forEach(b => { b.disabled = true; }); await api("agent_answer", { id, ask: ask.id, answer }).catch(fail); };
+  const { id } = job.chat, say = answer => async () => {
+    const all = box.querySelectorAll("button"), lock = on => all.forEach(b => { b.disabled = on; });
+    lock(true);
+    await api("agent_answer", { id, ask: ask.id, answer }).catch(err => { lock(false); fail(err); });
+  };
   const [title, every] = { command: ["Run this command?", "Allow every command in this chat"], delete: ["Delete this?", "Allow every deletion in this chat"], web: ["Open this address with curl?", "Allow every web page in this chat"] }[ask.kind];
   box = el("div", "allow", el("b", "", title), el("pre", "", ask.what), el("div", "", button("Allow", say("yes"), ""), button(every, say("always")), button("Don't allow", say("no"))));
   box.dataset.id = ask.id;
@@ -2082,7 +2204,8 @@ function stepNode(msg) {
   if (!msg.detail) return el("div", cls, el("div", "", ...title));
   const pre = el("pre"), diff = msg.name === "write_file" || msg.name === "edit_file";
   if (diff) for (const line of msg.detail.split("\n")) pre.append(el("span", line[0] === "+" ? "plus" : line[0] === "-" ? "minus" : "", line), "\n");
-  else pre.textContent = msg.detail;
+  if (diff && msg.hidden) pre.append(`… ${msg.hidden} more line${msg.hidden === 1 ? "" : "s"}`);
+  if (!diff) pre.textContent = msg.detail;
   return el("details", cls, el("summary", "", ...title), pre);
 }
 function compactNode(msg) {
@@ -2131,7 +2254,7 @@ function agentFields(changed) {
   return [
     number("context", "Context size, tokens", "When it is full, the older part becomes a summary. A smaller size makes long work faster, because every step rereads the conversation", { min: Math.min(8000, most), max: most, placeholder: `${most.toLocaleString("en")}, all the model can hold` }),
     compact,
-    ...agentMode() ? [number("steps", "Steps of one task", "The agent stops after this many answers of the model", { min: 1, max: 10000, placeholder: "60" }), show] : []];
+    ...agentMode() ? [number("steps", "Steps of one task", "The agent stops after this many answers of the model. Without a number it works until the task is done or the budget or hours are used up", { min: 1, max: 10000, placeholder: "No limit" }), show] : []];
 }
 
 /* ── Folder and terminal: only inside the program ── */

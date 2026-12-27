@@ -44,7 +44,7 @@ HELP = """\
 /model [name]        choose a model, for example /model deepseek
 /effort [level]      how much the model thinks: none, low, high…
 /context [tokens]    how much of the conversation the model holds; max is all it can
-/steps [number]      how many steps one task may take
+/steps [number|max]  how many steps one task may take; max is no limit
 /profiles            switch to another budget or add one
 /budget 10           dollars per month
 /hours 8             working hours per day
@@ -61,6 +61,10 @@ Ctrl+C stops the agent. End a line with \\ to continue the message on the next o
 
 class Failure(Exception):
     """A problem to show to the user as it is."""
+
+
+class Lost(Failure):
+    """The program didn't answer. It may still be working."""
 
 
 # ───────────────────────────── screen ─────────────────────────────
@@ -349,7 +353,7 @@ class Program:
             return conn, conn.getresponse()
         except (OSError, http.client.HTTPException):
             conn.close()
-            raise Failure("AI Extender was closed. Start it again.") from None
+            raise Lost("AI Extender was closed. Start it again.") from None
 
     def stay(self):
         """Takes the place of the program as soon as it closes, so that the proxy for other apps goes on."""
@@ -368,12 +372,27 @@ class Program:
         try:
             out = json.loads(resp.read())
         except (OSError, ValueError) as e:
-            raise Failure(f"AI Extender didn't answer: {e}") from None
+            raise Lost(f"AI Extender didn't answer: {e}") from None
         finally:
             conn.close()
         if resp.status != 200:
             raise Failure(out["error"]["message"])
         return out
+
+    def insist(self, name, **data):
+        """One lost request must not part the terminal from the agent, which goes on in the program."""
+        token = self.token
+        for wait in [0.5] * 10 + [0]:
+            try:
+                return self.call(name, **data)
+            except Lost:
+                if not wait:
+                    raise
+                time.sleep(wait)
+            except Failure:
+                if name == "agent_start" or self.token == token:
+                    raise
+                raise Lost("AI Extender was closed. Start it again.") from None   # a new copy has taken its place, without that work
 
 
 # ───────────────────────────── agent ─────────────────────────────
@@ -482,8 +501,7 @@ class Cli:
         """The id of a budget, which is saved if it is new."""
         name = self.id_of(p)
         if name not in self.program.call("load")["profile"]:
-            self.program.call("put", kind="profile", item={"id": name, "budget": p["budget"], "hours": p["hours"], "freeAt": 0,
-                                                           "month": "", "spent": 0, "day": "", "busy": 0})
+            self.program.call("put", kind="profile", item={"id": name, "budget": p["budget"], "hours": p["hours"], "month": "", "spent": 0, "day": ""})
         return name
 
     def used(self, p):
@@ -712,7 +730,7 @@ class Cli:
         self.attach()
         self.save_chat()
         try:
-            state = self.program.call("agent_start", id=self.chat["id"], text=text, access=access)
+            state = self.program.insist("agent_start", id=self.chat["id"], text=text, access=access, key=uuid.uuid4().hex)
         except Failure as e:
             raise Failure("The program that is open is older than this file. Close it and start this again.") if str(e) == "Unknown call" else e
         return self.follow(state, out)
@@ -721,7 +739,7 @@ class Cli:
         """Shows what the agent does until it finishes. Returns False if it was stopped or failed."""
         name, chat, seq, run = self.chat["id"], state["chat"], state["seq"], state["run"]
         messages, spinner = chat["messages"], Spinner()
-        cost, started, stopping = chat.get("cost") or 0, time.monotonic(), False
+        cost, started, stopping = chat.get("cost") or 0, time.monotonic() - state.get("seconds", 0), False
         writing = ""            # what is being printed now: content, reasoning or nothing
         show = lambda *a, **k: print(*a, **k, flush=True, file=sys.stderr if out else None)
 
@@ -737,11 +755,11 @@ class Cli:
                 if state["ask"] and not stopping:
                     line()
                     number = state["ask"]["id"]
-                    answer = self.question(state["ask"], lambda: number == (self.program.call(
+                    answer = self.question(state["ask"], lambda: number == (self.program.insist(
                         "agent_watch", id=name, since=seq, run=run)["ask"] or {}).get("id"))
                     if answer:
-                        self.program.call("agent_answer", id=name, ask=number, answer=answer)
-                state = self.program.call("agent_watch", id=name, since=seq, run=run)
+                        self.program.insist("agent_answer", id=name, ask=number, answer=answer)
+                state = self.program.insist("agent_watch", id=name, since=seq, run=run)
                 if "chat" in state:   # too much has happened since the last look
                     chat, messages, seq, run = state["chat"], state["chat"]["messages"], state["seq"], state["run"]
                 for event in state.get("events", ()):
@@ -790,9 +808,9 @@ class Cli:
                 stopping = True
                 line()
                 show(dim("Stopping…"))
-                self.program.call("agent_stop", id=name)
+                self.program.insist("agent_stop", id=name)
         line()
-        self.chat = self.program.call("agent_watch", id=name)["chat"]
+        self.chat = self.program.insist("agent_watch", id=name)["chat"]
         last = next((m for m in reversed(self.chat["messages"]) if m["role"] == "assistant"), {})
         if out:
             if not state["error"] and not stopping:
@@ -816,22 +834,25 @@ class Cli:
     def show_step(msg, short=False, show=print):
         """One action of the agent: what was done, and the important part of the result."""
         show((paint("32", "+ ") if msg.get("ok") else paint("31", "x ")) + clean(msg.get("title") or msg["name"]).replace("\n", " "))
-        lines = [x for x in clean(msg.get("detail") or "").split("\n") if x.strip()]
-        if short or not lines or msg["name"] not in ("write_file", "edit_file", "run_command"):
+        lines = clean(msg.get("detail") or "").split("\n")
+        if short or not any(lines) or msg["name"] not in ("write_file", "edit_file", "run_command"):
             return
         width = max(20, shutil.get_terminal_size()[0] - 5)
         if msg["name"] == "run_command":
-            some = lines[-6:]
-            more = len(lines) - len(some)
+            last = [i for i, x in enumerate(lines) if x.strip()][-6:]
+            some = [lines[i] for i in last]
+            more = last[0] if last else 0
         else:
             lines = [x for x in lines if not x.startswith("@@")]
             some = lines[:10]
             more = len(lines) - len(some)
+        if more:
+            more += msg.get("hidden", 0)   # the program sends only a part of a long text
         if more and msg["name"] == "run_command":
             show(dim(f"    … {ax.count_of(more, 'line')} above"))
         for x in some:
-            show("    " + (paint("32", x[:width]) if x[0] == "+" and msg["name"] != "run_command" else
-                           paint("31", x[:width]) if x[0] == "-" and msg["name"] != "run_command" else dim(x[:width])))
+            show("    " + (paint("32", x[:width]) if x[:1] == "+" and msg["name"] != "run_command" else
+                           paint("31", x[:width]) if x[:1] == "-" and msg["name"] != "run_command" else dim(x[:width])))
         if more and msg["name"] != "run_command":
             show(dim(f"    … {ax.count_of(more, 'line')} more"))
 
@@ -899,8 +920,10 @@ class Cli:
             print(dim("Every step rereads the conversation, so a smaller number makes long work faster. /context max brings all of it back."))
         elif name == "steps":
             if rest:
-                self.set("steps", int(self.number(rest, 1, 10000)))
-            print(f"The agent stops after {self.chat['settings'].get('steps') or ax.STEPS} steps of one task.")
+                self.set("steps", None if rest.lower() == "max" else int(self.number(rest, 1, 10000)))
+            steps = self.chat["settings"].get("steps")
+            print(f"The agent stops after {steps} steps of one task. /steps max removes the limit." if steps
+                  else "No limit of steps: the agent works until the task is done or the budget or hours are used up.")
         elif name == "effort":
             levels = ((self.model().get("reasoning") or {}).get("supported_efforts")) or []
             if not levels:

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.1
+
+- The hours of a day are counted by the clock, exactly as the bar shows them, and the budget by the money spent
+- A simpler side panel: one profile with its two limits and its chats. The other profiles open in their own window
+- The agent works until the task is done: there is no limit of 60 steps by default
+- If the connection to the agent is lost for a moment, the chat finds it again instead of showing an error
+- If a provider ends an answer while the model is still thinking, the request goes to another provider
+- The length of a prompt is estimated more exactly, so the speeds keep closer to the budget
+- Long changes and outputs show the right number of hidden lines
+
 ## 1.2.0
 
 - **Agent.** The program and the terminal can now do whole tasks: read, write, move and delete files in your folder, run commands and tests, and fix what fails. Changes to files can be undone; commands and deletions ask first.

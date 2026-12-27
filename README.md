@@ -74,7 +74,7 @@ With `-p` the agent only reads files. `--yes` lets it change them and run comman
 The first start goes through all the settings: key, budget, hours, port and model, then asks whether you want to try the agent
 or only need the proxy. The model is chosen from the full list with speeds; type a part of the name to search.
 
-Every answer ends with the same bars as in the window: spent this month, worked today and worked this month.
+Every answer ends with three bars: spent this month, worked today and worked this month.
 
 | Command | |
 | --- | --- |
@@ -135,6 +135,7 @@ $0.03 per million output tokens, that is an answer speed of 373 tokens per secon
 1. The prompt goes to the model at once, while the program waits as long as reading should take.
 2. The answer is shown no faster than the allowed speed.
 3. Once the real cost is known, the rest of the answer is paced by it. If something is left over, the next answers come a little slower.
+4. The length of a prompt is estimated first. The real number of tokens corrects the estimates for the next prompts.
 
 The budget is kept only by these two speeds: the program never pauses to save money.
 Requests of one budget are served one after another.
@@ -144,6 +145,8 @@ the size of the prompt, because some providers are cheap to write and dear to re
 makes them higher. The cheapest provider may run a compressed version of the model, or an open model in a slower half-price tier.
 
 When a profile's budget for the month is used up, its requests are refused until the next month.
+The hours of a day are counted by the clock, from sending a message to the end of its answer; the time when the agent runs commands isn't counted.
+When they are used up, the requests are refused until the next day.
 Each budget has its own limit, so two $10 profiles can spend $20 together. The last request before the limit may go slightly over it.
 For a hard cap, also set a limit on the key at OpenRouter.
 

@@ -66,8 +66,11 @@ class FakeOpenRouter(BaseHTTPRequestHandler):
             text, calls = script.pop(0) if "tools" in body else ("SUMMARY", [])
             delta = {"content": text, "tool_calls": [{"index": i, "id": f"c{len(seen)}{i}", "type": "function", "function": {
                 "name": name, "arguments": json.dumps(args)}} for i, (name, args) in enumerate(calls)]}
-            return self.reply(b"data: " + json.dumps({"choices": [{"delta": delta}], "usage": {
-                "prompt_tokens": ax.est_prompt(body), "completion_tokens": 20, "cost": 0.001}}).encode() + b"\n\ndata: [DONE]\n\n")
+            cut = text.startswith("CUT")   # the answer has reached its longest length
+            if text == "CUT":
+                delta = {"reasoning": "Hmm"}
+            return self.reply(b"data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": "length" if cut else None}], "provider": "P", "usage": {
+                "prompt_tokens": ax.est_prompt(body), "completion_tokens": (body.get("max_tokens") if text == "CUT full" else 0) or 1000 if cut else 20, "cost": 0.001}}).encode() + b"\n\ndata: [DONE]\n\n")
         if body["messages"][-1]["content"] == "fail":
             return self.reply(b'{"error": {"message": "bad key", "code": 401}}', 401)
         # 100 estimated tokens, 140 real ones
@@ -231,12 +234,44 @@ class Proxy(Base):
         for headers in ({"Origin": "https://evil.example"}, {"Origin": "null"}, {"Host": "evil.example"}):
             self.assertEqual(post(port, "/v1/chat/completions", message(), **headers)[0], 403)
 
+    def test_estimates_learn_from_real_counts(self):
+        usage = ax.Usage(self.dir / "usage.json")
+        usage.learn("m", 10, 100)   # too short to tell
+        self.assertEqual(usage.ratio("m"), 1)
+        usage.learn("m", 1300, 1000)
+        self.assertAlmostEqual(usage.ratio("m"), 1.3)
+        usage.learn("m", 1100, 1000)
+        usage.learn("m", None, 1000)
+        self.assertAlmostEqual(usage.ratio("m"), 1.2)
+        usage.add(0, 0, 0, {"budget_month": 10, "hours_per_day": 24}, 0)
+        self.assertAlmostEqual(ax.Usage(self.dir / "usage.json").ratio("m"), 1.2)
+
+    def test_attachments_are_noticed(self):
+        self.assertFalse(ax.has_media([{"role": "user", "content": "hi"}, {"role": "tool", "content": [{"type": "text", "text": "x"}]}]))
+        self.assertTrue(ax.has_media([{"role": "user", "content": [{"type": "text", "text": "x"}, {"type": "file", "file": {}}]}]))
+        self.assertTrue(ax.has_media([{"role": "user", "content": [{"type": "tool_result", "content": [{"type": "image"}]}]}]))
+        self.assertFalse(ax.has_media("hi"))
+        ax.est_prompt({"messages": [{"content": [{"type": "tool_use", "input": {"type": ["a"]}}]}]})
+
+    def test_long_changes_say_how_much_is_hidden(self):
+        for size in (5, 199, 200, 285):
+            plus, minus, diff, hidden = ax.diff_of("", "\n".join(f"line {i}" for i in range(size)))
+            shown = sum(x.startswith("+") for x in diff.split("\n"))
+            self.assertEqual((plus, minus, shown + hidden), (size, 0, size))
+        old = [f"line {i}" for i in range(2000)]
+        new = [x + "!" if i % 10 == 0 else x for i, x in enumerate(old)]
+        plus, minus, diff, hidden = ax.diff_of("\n".join(old), "\n".join(new))
+        shown = sum(not x.startswith("@@") for x in diff.split("\n"))
+        self.assertEqual((plus, minus, shown + hidden), (200, 200, 200 * 6 - 2))   # two lines around every change
+
     def test_limits(self):
         engine, port = self.engine(budget_month=1)
-        engine.usage.add(1, 0, 0, 0, engine.cfg, 0)
+        engine.usage.add(1, 0, 0, engine.cfg, 0)
         self.assertEqual(post(port, "/v1/chat/completions", message())[0], 402)
         engine, port = self.engine(hours_per_day=1)
-        engine.usage.add(0, 0, 0, 3600, engine.cfg, 0)
+        engine.usage.add(5, 0, 0, engine.cfg, 3599)   # hours are counted by the clock, whatever was spent
+        self.assertEqual(post(port, "/v1/chat/completions", message())[0], 200)
+        engine.usage.add(0, 0, 0, engine.cfg, 1)
         self.assertEqual(post(port, "/v1/chat/completions", message())[0], 429)
 
 
@@ -285,7 +320,7 @@ class Program(Base):
 
     def test_a_spent_profile_does_not_stop_the_others(self):
         self.call("config", api_key="k", model="m/x")
-        self.app.engine.usage.add(10, 0, 0, 0, {"budget_month": 10, "hours_per_day": 24}, 0)
+        self.app.engine.usage.add(10, 0, 0, {"budget_month": 10, "hours_per_day": 24}, 0)
         self.assertEqual(self.chat(10), 402)
         self.assertEqual(self.chat(100000), 200)
 
@@ -361,6 +396,105 @@ class Program(Base):
         self.assertIn("compacted", out.getvalue())
         text = json.dumps(seen[-1]["messages"])
         self.assertTrue("SUMMARY" in text and "question 0" not in text and "question 3" in text)
+
+    def test_agent_survives_lost_requests(self):
+        chat = self.terminal()
+        real, lost = chat.program.call, []
+
+        def shaky(name, **data):   # the program gets the first request of each kind, but its reply is lost
+            out = real(name, **data)
+            if name.startswith("agent_") and name not in lost:
+                lost.append(name)
+                raise cli.Lost("no reply")
+            return out
+        chat.program.call = shaky
+        script[:] = [("", [("write_file", {"path": "a.txt", "content": "one"})]), ("All done", [])]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(chat.send("do it"))
+        self.assertLessEqual({"agent_start", "agent_watch"}, set(lost))
+        self.assertEqual([m["role"] for m in chat.chat["messages"]], ["user", "assistant", "tool", "assistant"])
+
+    def test_agent_asks_for_a_longer_answer(self):
+        chat = self.terminal()
+        old, ax_model = MODEL["supported_parameters"], self.app.engine.prices["m/x"]
+        self.addCleanup(MODEL.update, supported_parameters=old)
+        ax_model["supported_parameters"] = MODEL["supported_parameters"] = ["tools", "max_tokens"]
+        self.app.engine.providers = lambda model, wait=0: [{"name": "P", "slug": "p", "pricing": MODEL["pricing"], "tier": None, "down": False, "longest": 50000},
+                                                         {"name": "Q", "slug": "q/fp8", "pricing": {"prompt": "0.000003", "completion": "0.000003"},
+                                                          "tier": None, "down": False, "longest": 3000}]
+        limits = lambda: [m.get("max_tokens") for m in seen]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            seen.clear()
+            script[:] = [("CUT", []), ("", [("list_files", {})]), ("CUT here", []), ("All done", [])]
+            self.assertTrue(chat.send("think"))
+            self.assertEqual(limits(), [None, 3000, 3000])   # stays until the task is done
+            self.assertEqual([m["provider"]["order"] for m in seen], [["p", "q/fp8"], ["q/fp8"], ["q/fp8"]])   # P has ended it too early
+            self.assertIn("Write “continue”", out.getvalue())
+            self.assertTrue(chat.send("continue"))
+            script[:] = [("CUT", []), ("CUT", [])]
+            with self.assertRaisesRegex(cli.Failure, "1000 tokens, on thinking"):
+                chat.send("again")
+            chat.chat["settings"]["max_tokens"] = 500   # the user's own limit isn't changed
+            chat.save_chat()
+            seen.clear()
+            script[:] = [("CUT", [])]
+            with self.assertRaisesRegex(cli.Failure, "Raise that limit"):
+                chat.send("own")
+            self.assertEqual(limits(), [500])
+
+    def test_agent_raises_its_own_limit(self):
+        chat = self.terminal()
+        self.addCleanup(MODEL.update, supported_parameters=MODEL["supported_parameters"])
+        self.app.engine.prices["m/x"]["supported_parameters"] = MODEL["supported_parameters"] = ["tools", "max_tokens"]
+        self.app.engine.providers = lambda model, wait=0: [
+            {"name": "P", "slug": "p", "pricing": MODEL["pricing"], "tier": None, "down": False, "longest": 50000}]
+        with contextlib.redirect_stdout(io.StringIO()):
+            seen.clear()
+            script[:] = [("CUT full", [("list_files", {})])] * 4 + [("All done", [])]
+            self.assertTrue(chat.send("a big file"))
+        self.assertEqual([m.get("max_tokens") for m in seen], [None, 4000, 16000, 50000, 50000])
+
+    def test_terminal_says_that_the_program_was_closed(self):
+        program = cli.Program.__new__(cli.Program)
+        program.token = "old"
+
+        def call(name, **data):
+            if program.token == "old":
+                program.token = "new"   # another copy has opened
+                raise cli.Lost("no answer")
+            raise cli.Failure("The agent isn't working in this chat.")
+        program.call = call
+        with self.assertRaisesRegex(cli.Lost, "was closed"):
+            program.insist("agent_watch", id="x")
+        with self.assertRaisesRegex(cli.Failure, "isn't working"):
+            program.insist("agent_watch", id="x")
+
+    def test_agent_works_until_the_task_is_done(self):
+        chat = self.terminal()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            script[:] = [("", [("list_files", {})])] * 70 + [("All done", [])]
+            self.assertTrue(chat.send("long"))
+            self.assertIn("All done", out.getvalue())
+            chat.command("/steps 2")
+            script[:] = [("", [("list_files", {})])] * 3
+            chat.send("short")
+            self.assertEqual(len(script), 1)
+            self.assertIn("stopped after 2 steps", out.getvalue())
+            chat.command("/steps max")
+            self.assertIn("No limit of steps", out.getvalue())
+        script.clear()
+
+    def test_agent_reads_any_output(self):
+        folder = self.dir / "out"
+        folder.mkdir()
+        tools = ax.Tools(str(folder), ax.Copies("x"), lambda kind, what: True, 5000, False, threading.Event())
+        link = "\x1b]8;;http://x\x1b\\name\x1b]8;;\x1b\\"
+        for text, shown in (("<!-- a -->\n" * 60 + "<template>", "<template>"), (link + "\nERROR: 3 failed\ndone\x07", "ERROR: 3 failed"),
+                            ((link + "\n") * 20000 + "end", "end")):
+            tools.execute = lambda command, seconds: (text, 0, "")
+            started = time.monotonic()
+            self.assertIn(shown, tools.call("run_command", json.dumps({"command": "x"}))["content"])
+            self.assertLess(time.monotonic() - started, 3)
 
     def test_agent_prompt_is_short(self):
         self.assertLess(ax.est_prompt({"messages": [{"role": "system", "content": ax.agent_prompt(str(self.dir), True)}], "tools": ax.TOOLS}), 2000)
