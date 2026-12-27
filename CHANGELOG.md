@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.0
+
+- Two experimental settings of the agent, both off by default. **Enable caching**: the agent rereads the conversation faster, because providers charge less for what they have just read. **Smart summarizing**: in long tasks the agent writes short notes and reads them instead of its older steps.
+- The speeds in the list of models and in the chat are now those of the cheapest provider, the one that gets the requests. Before, they followed the only price that OpenRouter's list has for a model, often that of a dearer provider. The time of reading also follows the price of the cheapest provider from the start, so a high price in that list no longer slows it down.
+- A click on a file shows it below the list, in place of the terminal, with line numbers and coloured code; Markdown is shown formatted. It follows the agent's changes. **Send to chat** adds the file to the message, as the click did before.
+- Below the limits of a profile there is now the number of all tokens it has used, input, cached and output together. It adds up over all models and months. In the CLI it is below the bars, and `/tokens` shows each kind for every budget. The count starts with this version.
+- Fixed: when choosing a model for the agent, the window always said that the current model can't use tools.
+- Fixed: a request cut off by closing the program or reloading the web page is now counted too.
+
 ## 1.2.1
 
 - The hours of a day are counted by the clock, exactly as the bar shows them, and the budget by the money spent

@@ -57,6 +57,18 @@ the files, writes and changes them, runs commands and tests, and fixes what fail
 
 Every step rereads the whole conversation, so long tasks are slow on a small budget. A smaller context makes them faster.
 
+### Experimental settings
+
+Two settings of the agent can make long tasks much faster. Both are off at first: turn them on in the chat's settings, or with
+`/caching on` and `/smart on` in the terminal. They change nothing for ordinary chats and other apps.
+
+- **Enable caching.** Providers charge less for the part of a prompt they have just read. The reading speed then follows this real price,
+  and the request goes to the provider where the next steps together should cost the least, so the answer itself may come more slowly.
+  If a provider has forgotten the prompt, the request costs the full price and the next answers make up for it. The budget is still kept only by the two speeds.
+- **Smart summarizing.** When rereading the older steps has cost more than notes would, the agent is asked to write short notes in its next answer.
+  From then on it reads your messages, its notes and its last steps. Small details may get lost, and then it reads the files again.
+  The saved chat stays whole: turn the setting off, and the agent sees all of it again.
+
 ## In the terminal
 
 `ai-extender-cli.py` is the same agent and proxy without a window. It comes in AI-Extender-Python.zip and
@@ -74,7 +86,7 @@ With `-p` the agent only reads files. `--yes` lets it change them and run comman
 The first start goes through all the settings: key, budget, hours, port and model, then asks whether you want to try the agent
 or only need the proxy. The model is chosen from the full list with speeds; type a part of the name to search.
 
-Every answer ends with three bars: spent this month, worked today and worked this month.
+Every answer ends with three bars: spent this month, worked today and worked this month. The tokens used so far are below them.
 
 | Command | |
 | --- | --- |
@@ -82,6 +94,8 @@ Every answer ends with three bars: spent this month, worked today and worked thi
 | `/web on` | let the agent look things up on the web |
 | `/allow all` | run commands without asking |
 | `/context 32000` | use a smaller context |
+| `/caching on`, `/smart on` | [experimental settings](#experimental-settings) for faster long tasks |
+| `/tokens` | show all the tokens used so far: input, cached and output |
 | `/model`, `/profiles` | switch to another model or budget |
 | `/instructions` | show everything the agent is told |
 | `/help` | list all the commands |
@@ -142,7 +156,7 @@ Requests of one budget are served one after another.
 
 Requests go to the cheapest provider of the model. If it can't take a request, the next cheapest one gets it. The order depends on
 the size of the prompt, because some providers are cheap to write and dear to read. A dearer provider makes both speeds lower and a cheaper one
-makes them higher. The cheapest provider may run a compressed version of the model, or an open model in a slower half-price tier.
+makes them higher. The list of models shows the speeds of the provider that is the cheapest for a prompt of 10,000 tokens. The cheapest provider may run a compressed version of the model, or an open model in a slower half-price tier.
 
 When a profile's budget for the month is used up, its requests are refused until the next month.
 The hours of a day are counted by the clock, from sending a message to the end of its answer; the time when the agent runs commands isn't counted.

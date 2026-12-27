@@ -45,10 +45,13 @@ HELP = """\
 /effort [level]      how much the model thinks: none, low, high…
 /context [tokens]    how much of the conversation the model holds; max is all it can
 /steps [number|max]  how many steps one task may take; max is no limit
+/caching [on|off]    experimental: reread the conversation faster, at the lower price of the provider's cache
+/smart [on|off]      experimental: smart summarizing, the agent reads its own notes instead of its older steps
 /profiles            switch to another budget or add one
 /budget 10           dollars per month
 /hours 8             working hours per day
-/usage               spending and working time of every budget
+/usage               spending, working time and tokens of every budget
+/tokens              all the tokens used so far: input, cached and output
 /thinking            show or hide the model's reasoning
 /instructions        show everything the agent is told
 /proxy               turn the proxy for other apps on or off
@@ -141,12 +144,20 @@ def usage_lines(p):
     rows = [("Spent this month", p["spent"], p["budget"], f"{money(p['spent'])} of ${p['budget']:g}"),
             ("Worked today", p["today"], p["hours"] * 3600, f"{hms(p['today'])} of {p['hours']:g} h"),
             ("Worked this month", p["worked"], ax.month_seconds(p["hours"]), f"{hms(p['worked'])} of {ax.DAYS * p['hours']:g} h")]
+    used = (tokens(sum(tokens_of(p))) if "output" in p
+            else "not counted by the open program, it is an older version. Restart it.")
     return [f"{dim(f'{title:19}')}" + (f"{bar(used, most)}  {dim(text)}" if most else dim(money(used)))
-            for title, used, most, text in rows]
+            for title, used, most, text in rows] + [
+        dim(f"{'Tokens used':19}{used}")]
+
+
+def tokens_of(p):
+    """New input, input from the cache and output of all models since the budget's first request."""
+    return [p.get(kind, 0) for kind in ("input", "cached", "output")]
 
 
 def tokens(x):
-    return f"{x / 1e6:.3g}M" if x >= 999_500 else f"{x / 1000:.3g}k" if x >= 1000 else f"{x:.0f}"
+    return f"{x / 1e9:.4g}B" if x >= 999_500_000 else f"{x / 1e6:.3g}M" if x >= 999_500 else f"{x / 1000:.3g}k" if x >= 1000 else f"{x:.0f}"
 
 
 def speed(x):
@@ -412,15 +423,21 @@ def can_work(m):
     return "tools" in (m.get("supported_parameters") or [])
 
 
-def pick_models(models, budget, hours, words="", agent=False):
-    """(model, read_tps, write_tps) of every model that fits the search: the fastest first, free ones at the end."""
+def pick_models(models, budget, hours, words="", agent=False, best=None):
+    """(model, read_tps, write_tps) of every model that fits the search: the fastest first, free ones at the end.
+    best: what the cheapest provider charges, from the program."""
     out = []
     for m in models:
-        speeds = ax.budget_speeds(m, budget, hours) or (0.0, 0.0)
+        speeds = ax.budget_speeds(m, budget, hours, best_price(best, m, agent)) or (0.0, 0.0)
         text = f"{m['id']} {m.get('name', '')}".lower()
         if suitable(m) and (can_work(m) or not agent) and all(w in text for w in words.lower().split()):
             out.append((m, *speeds))
     return sorted(out, key=lambda x: (is_free(x[0]), -(x[2] or 1e18), -(x[1] or 1e18), x[0]["id"]))
+
+
+def best_price(best, m, agent):
+    pay = (best or {}).get(m["id"])
+    return pay and (pay[2:] if agent else pay[:2])
 
 
 def is_free(m):
@@ -437,6 +454,7 @@ def model_line(m, read, write):
 class Cli:
     def __init__(self, program, app=None):
         self.program, self.app, self.models, self.thinking = program, app, [], False
+        self.best = {}                                 # model id -> what its cheapest provider charges
         self.wanted = None                             # whether the user has chosen to use the agent
         self.state = program.call("state")
         self.chat = None
@@ -450,6 +468,13 @@ class Cli:
 
     def load_models(self):
         self.models = self.program.call("models")["data"]
+
+    def load_best(self, models):
+        """The prices of the cheapest providers. The program remembers them, so asking again is quick."""
+        try:
+            self.best.update(self.program.call("offers", ids=[m["id"] for m in models if suitable(m) and not is_free(m)])["prices"])
+        except (Failure, Lost):
+            pass   # the prices from the list remain
 
     def ask_key(self):
         saved = self.state["has_key"]
@@ -507,7 +532,7 @@ class Cli:
     def used(self, p):
         """What the budget has really used, by every program."""
         return next((u for u in self.state["profiles"] if (u["budget"], u["hours"]) == (p["budget"], p["hours"])),
-                    {"budget": p["budget"], "hours": p["hours"], "spent": 0, "today": 0, "worked": 0, "total": 0})
+                    {"budget": p["budget"], "hours": p["hours"], "spent": 0, "today": 0, "worked": 0, "total": 0, "input": 0, "cached": 0, "output": 0})
 
     def budget(self):
         return self.budget_of(self.chat) if self.chat else self.state
@@ -552,10 +577,13 @@ class Cli:
         if not self.models:
             self.load_models()
         p = self.budget()
+        if not any(m["id"] == words for m in self.models):
+            print(dim("Checking the prices…"))
+            self.load_best(self.models)
         model = words if any(m["id"] == words and (can_work(m) or not agent) for m in self.models) else choose(
             f"Choose a model. Speeds are the maximum for {profile_name(p)}", MODEL_HEADER,
             lambda text: [(m["id"], model_line(m, read, write)) for m, read, write in
-                          pick_models(self.models, p["budget"], p["hours"], text, agent)],
+                          pick_models(self.models, p["budget"], p["hours"], text, agent, self.best)],
             words, self.chat["model"] if self.chat else self.state["id"])
         if model:
             self.set_model(model)
@@ -657,6 +685,8 @@ class Cli:
                 print("\n" + paint("1;34", "> ") + clean(m["content"]))
             elif m["role"] == "tool":
                 self.show_step(m, short=True)
+            elif m.get("own"):
+                print(dim("The agent has written notes in place of its earlier steps."))
             elif m.get("content"):
                 print("\n" + (clean(m["content"]) if m["role"] == "assistant" else dim(clean(m["content"])[:500])))
         print()
@@ -667,13 +697,12 @@ class Cli:
 
     def show_model(self):
         p, chat = self.budget(), self.chat
-        if (chat["model"], p["budget"], p["hours"]) == (self.state["id"], self.state["budget"], self.state["hours"]):
-            speeds = self.state["read"], self.state["write"]   # may be set by hand
-        else:
-            if not self.models:
-                self.load_models()
-            speeds = ax.budget_speeds(next((m for m in self.models if m["id"] == chat["model"]), None),
-                                      p["budget"], p["hours"]) or (0, 0)
+        speeds, m = None, self.model()
+        same = (chat["model"], p["budget"], p["hours"]) == (self.state["id"], self.state["budget"], self.state["hours"])
+        if m and (self.state["auto"] or not same):   # otherwise they are set by hand
+            self.load_best([m])
+            speeds = ax.budget_speeds(m, p["budget"], p["hours"], best_price(self.best, m, can_work(m)))
+        speeds = speeds or ((self.state["read"], self.state["write"]) if same else (0, 0))
         print(f"{paint('1', chat['model'])}  {dim(f'{profile_name(p)}, reading up to {speed(speeds[0])} t/s, answer up to {speed(speeds[1])} t/s')}")
         size, own = ax.context_length(self.model()), chat["settings"].get("context")
         print(dim(f"Folder: {self.folder}"))
@@ -770,6 +799,10 @@ class Cli:
                         if event["msg"]["role"] == "tool":
                             line()
                             self.show_step(event["msg"], show=show)
+                        elif event["msg"].get("own"):
+                            line()
+                            count = event["msg"]["messages"]
+                            show(dim(f"The agent has written notes in place of {count} earlier step{'' if count == 1 else 's'}."))
                         elif event["msg"]["role"] in ("note", "compact"):
                             line()
                             if event["msg"]["content"]:
@@ -889,6 +922,17 @@ class Cli:
             print(paint("1", profile_name(p)) + dim(f"  worked in total {hms(p['total'])}"))
             print("\n".join(usage_lines(p)))
 
+    def show_tokens(self):
+        self.state = self.program.call("state")
+        if any("output" not in p for p in self.state["profiles"]):
+            raise Failure("The program that is open is an older version and doesn't count tokens. Close it and start it again.")
+        rows = [(profile_name(p), tokens_of(p)) for p in self.state["profiles"]] or [(profile_name(self.budget()), [0, 0, 0])]
+        if len(rows) > 1:
+            rows.append(("Together", [sum(column) for column in zip(*(counts for _, counts in rows))]))
+        print(dim(f"{'Tokens used':25} {'Input':>12} {'Cached':>13} {'Output':>11} {'Total':>14}"))
+        for name, (new, cached, out) in rows:
+            print(f"{name:25} {new:>12,} {cached:>13,} {out:>11,} {new + cached + out:>14,}")
+
     def proxy(self, on):
         self.state = self.program.call("proxy_start" if on else "proxy_stop")
         print(f"Proxy for other apps: http://127.0.0.1:{self.state['port']}/v1" + dim(" (any text works as the key)")
@@ -924,6 +968,17 @@ class Cli:
             steps = self.chat["settings"].get("steps")
             print(f"The agent stops after {steps} steps of one task. /steps max removes the limit." if steps
                   else "No limit of steps: the agent works until the task is done or the budget or hours are used up.")
+        elif name in ("caching", "smart"):
+            key = {"caching": "cache", "smart": "notes"}[name]
+            on = {"on": True, "off": False}.get(rest.lower(), not self.chat["settings"].get(key))
+            self.set(key, on or None)
+            title = {"cache": "Caching", "notes": "Smart summarizing"}[key]
+            print(f"{title} is {'on' if on else 'off'}.")
+            if on:
+                print(dim({"cache": "Providers charge less for what they have just read, so the agent rereads the conversation faster.\n"
+                                    "It may choose another provider, with a slower answer.",
+                           "notes": "In long tasks the agent writes short notes and reads them instead of its older steps."}[key]
+                          + "\nThis feature is experimental: it may work differently from model to model."))
         elif name == "effort":
             levels = ((self.model().get("reasoning") or {}).get("supported_efforts")) or []
             if not levels:
@@ -958,7 +1013,8 @@ class Cli:
             if result["busy"]:
                 print(f"Open in another program: {', '.join(result['busy'])}. Close it and use /undo again.")
         elif name == "instructions":
-            info = self.program.call("agent_info", folder=str(self.folder), web=bool(self.chat["settings"].get("web")))
+            info = self.program.call("agent_info", folder=str(self.folder), web=bool(self.chat["settings"].get("web")),
+                                     notes=bool(self.chat["settings"].get("notes")))
             print(info["prompt"] + "\n\n" + paint("1", "Tools"))
             for t in info["tools"]:
                 fn = t["function"]
@@ -984,6 +1040,8 @@ class Cli:
             self.open_chat()
         elif name == "usage":
             self.show_usage()
+        elif name == "tokens":
+            self.show_tokens()
         elif name == "proxy":
             self.proxy(not self.state["running"])
         elif name == "thinking":
@@ -1156,6 +1214,8 @@ def main():
             cli.folder = cli.folder.resolve()
             cli.new_chat()
             cli.chat["settings"]["web"] = args.web   # nobody watches, so it isn't taken from the last chat
+            for name in ("cache", "notes"):          # nor are the experimental settings
+                cli.chat["settings"].pop(name, None)
             cli.chat["once"] = True                  # and the next chats don't take it from this one
             return 0 if cli.send(once, "all" if args.yes else "read", sys.stdout) else 130
         if not app:

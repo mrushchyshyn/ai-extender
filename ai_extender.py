@@ -28,6 +28,7 @@ import copy
 import difflib
 import errno
 import fnmatch
+import gzip
 import hashlib
 import hmac
 import html
@@ -57,11 +58,12 @@ import traceback
 import urllib.error
 import urllib.request
 import webbrowser
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 FROZEN = getattr(sys, "frozen", False)   # the compiled program: its data is kept next to the .exe
 HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG_FILE = HERE / "ai_extender_config.json"
@@ -75,9 +77,12 @@ API = "https://openrouter.ai/api/v1"
 
 DAYS = 31            # the longest month, so the budget lasts in any month
 PRICES_EVERY = 1800  # seconds between checks for new prices
+USUAL_PROMPT = 10_000   # tokens; the list of models shows the speeds of the provider that is the cheapest for such a prompt
 USUAL_ANSWER = 500   # tokens; weighs the price of the answer against the price of the prompt when choosing a provider
 DAY_NAMES = "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
 EVEN_OUT = 300       # being this many seconds ahead of the budget halves the speed, twice as many cut it to a third
+CACHE_LIFE = 600     # seconds a provider is expected to hold a prompt it has read; some do it for hours, some forget earlier
+CACHE_ASKED = 300    # the same for the models that hold it only when asked
 PING_EVERY = 10      # seconds of silence before the client gets a keep-alive
 MAX_BODY = 64 * 1024 * 1024
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
@@ -179,11 +184,12 @@ def floor_sig(x):
     return float(f"{math.floor(x * 10 ** exp) / 10 ** exp:.3g}") if exp >= 0 else float(math.floor(x / 10 ** -exp) * 10 ** -exp)
 
 
-def budget_speeds(model, budget, hours):
-    """The top (read_tps, write_tps) for this budget, or None if there is no budget or price."""
+def budget_speeds(model, budget, hours, pay=None):
+    """The top (read_tps, write_tps) for this budget, or None if there is no budget or price.
+    pay: the prices of the provider that will be chosen, if they are known. The list has one price per model, often of a dearer provider."""
     if not model or not budget:
         return None
-    pay = [price(model, "prompt"), price(model, "completion")]
+    pay = pay or [price(model, "prompt"), price(model, "completion")]
     if min(pay) < 0:
         return None
     return tuple(floor_sig(budget / month_seconds(hours) / p) if p else 0.0 for p in pay)
@@ -443,6 +449,8 @@ class Usage:
                 p.update(month=month, spent=0.0, worked=0.0)
             if p["day"] != day:
                 p.update(day=day, today=0.0)
+            for kind in ("input", "cached", "output"):   # tokens of all models since the profile's first request
+                p.setdefault(kind, 0)
 
     def get(self):
         with self.lock:
@@ -467,8 +475,8 @@ class Usage:
             with self.lock:
                 self.data["ratios"][model] = (new + self.data["ratios"].get(model, new)) / 2   # saved by add()
 
-    def add(self, cost, tokens_in, tokens_out, cfg, worked):
-        """worked: seconds from the start of the request to the end of its answer."""
+    def add(self, cost, tokens_in, tokens_out, cfg, worked, cached=0):
+        """worked: seconds from the start of the request to the end of its answer. cached: how many of tokens_in came from the cache."""
         with self.lock:
             self._roll()
             d = self.data
@@ -479,11 +487,16 @@ class Usage:
             budget, hours = float(cfg["budget_month"]), float(cfg["hours_per_day"])
             p = d["profiles"].setdefault(profile_key(cfg), {
                 "budget": budget, "hours": hours, "month": d["month"], "spent": 0.0,
-                "worked": 0.0, "day": time.strftime("%Y-%m-%d"), "today": 0.0, "total": 0.0})
+                "worked": 0.0, "day": time.strftime("%Y-%m-%d"), "today": 0.0, "total": 0.0,
+                "input": 0, "cached": 0, "output": 0})
             p["spent"] += cost
             p["today"] += worked
             p["worked"] += worked
             p["total"] += worked
+            cached = min(round(cached), round(tokens_in))
+            p["input"] += round(tokens_in) - cached
+            p["cached"] += cached
+            p["output"] += round(tokens_out)
             write_json(self.path, d)
 
 
@@ -521,6 +534,7 @@ class Upstream(threading.Thread):
         self.provider = ""      # who runs the model; the Responses format doesn't tell
         self.answer_est = 0.0   # estimate of the tokens generated so far
         self.accepted = False   # the model has started, so the request is billable
+        self.finished = 0.0     # when the model has finished
 
     def run(self):
         try:
@@ -543,6 +557,7 @@ class Upstream(threading.Thread):
             self.error = ApiError(e.code, f"OpenRouter: HTTP {e.code}", body)
         except Exception as e:  # network, TLS, dropped connection, broken JSON
             self.error = ApiError(502, f"No response from OpenRouter: {e}")
+        self.finished = time.monotonic()
         self.events.put(None)
 
     def _read_stream(self, resp):
@@ -590,12 +605,58 @@ class Lane:
         self.paid_until = 0.0             # the moment up to which the budget is used; if it is ahead, the work goes slower
 
 
+class Held:
+    """What the providers have read of the agent's conversations and probably still hold: they charge less for it.
+    This is a forecast, to choose the provider and to begin the answer in time. The budget is kept by the real cost."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.chats = collections.OrderedDict()   # (chat, model) -> {provider: (when, its parts)}
+        self.shares = {}   # (model, provider) -> (when, how much of a repeated prompt it has really held)
+
+    @staticmethod
+    def parts(body):
+        """The prompt piece by piece: what each one is, and how many tokens there are up to its end."""
+        total, out = 0.0, []
+        for part in ({"content": json.dumps(body.get("tools") or [])}, *body["messages"]):
+            total += est_prompt({"messages": [part]})
+            out.append((hashlib.sha256(json.dumps(part, sort_keys=True).encode()).digest(), total))
+        return out
+
+    def repeated(self, chat, model, provider, parts, life):
+        """The estimated tokens at the start of the prompt that this provider has read lately."""
+        with self.lock:
+            when, old = self.chats.get((chat, model), {}).get(provider, (-math.inf, []))
+        if time.monotonic() - when > life:
+            return 0.0
+        same = [now[1] for now, _ in itertools.takewhile(lambda x: x[0][0] == x[1][0], zip(parts, old))]
+        return same[-1] if same else 0.0
+
+    def share(self, model, offer, asked):
+        """How much of a repeated prompt to expect from its cache. What was seen over an hour ago may have changed."""
+        when, share = self.shares.get((model, offer["name"]), (-math.inf, 0))
+        return share if time.monotonic() - when < 3600 else 0.8 if offer.get("holds") or asked else 0.0
+
+    def learn(self, chat, model, offer, asked, parts, when, expected, cached):
+        """expected: how many real tokens were repeated; cached: how many of them were charged less."""
+        with self.lock:
+            if expected >= 2000:   # short prompts aren't held at all
+                self.shares[model, offer["name"]] = time.monotonic(), (self.share(model, offer, asked) + min(1.0, cached / expected)) / 2
+            self.chats.setdefault((chat, model), {})[offer["name"]] = when, parts
+            self.chats.move_to_end((chat, model))
+            while len(self.chats) > 30:
+                self.chats.popitem(last=False)
+
+
 class Engine:
     def __init__(self, cfg, usage, log=print):
         self.cfg, self.usage, self.log = cfg, usage, log
         self.prices = {}              # model id -> model object
         self.offers = {}              # model id -> what its providers offer: the list, when to load it again and the thread that loads it
         self.offers_lock = threading.Lock()
+        self.held = Held()            # used only for the agent, when caching is on
+        self.counted = {}             # profile key -> the moment up to which its hours are counted, if caching has counted some ahead
+        self.paces = {}               # chat -> the real speeds of its last request, also only with caching
         self.last_price = {}          # model id -> what a token of its last prompt cost, for models without a price of their own
         self.state = "stopped"
         self.cond = threading.Condition()
@@ -638,43 +699,77 @@ class Engine:
         if cfg["hours_per_day"] < 24 and worked >= cfg["hours_per_day"] * 3600:
             raise ApiError(429, f"AI Extender: the daily limit of {cfg['hours_per_day']:g} h is used up.")
 
-    def providers(self, model, wait=0):
+    def providers(self, model, wait=0, quiet=False):
         """What every provider of the model offers. The list loads in the background: it is empty or old until then.
-        wait: how many seconds the loading may take before the work goes on without it."""
+        wait: how many seconds the loading may take before the work goes on without it. quiet: a failure isn't logged."""
         with self.offers_lock:
             now = time.monotonic()
             found = self.offers.setdefault(model, {"list": [], "again": 0, "begun": 0, "loading": None})
             if now >= found["again"]:
                 found.update(again=now + PRICES_EVERY, begun=now, loading=threading.Thread(
-                    target=self.load_providers, args=(model, found), daemon=True))
+                    target=self.load_providers, args=(model, found, quiet), daemon=True))
                 found["loading"].start()
         if wait and found["loading"]:
             found["loading"].join(max(0, found["begun"] + wait - now))
         return found["list"]
 
-    def load_providers(self, model, found):
+    def load_providers(self, model, found, quiet=False):
         try:
-            with urllib.request.urlopen(f"{API}/models/{model}/endpoints", timeout=30) as r:
+            ask = urllib.request.Request(f"{API}/models/{model}/endpoints", headers={"Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(ask, timeout=30) as r:
+                data = gzip.decompress(r.read()) if r.headers.get("Content-Encoding") == "gzip" else r.read()
                 found["list"] = [{"name": o["provider_name"], "slug": o["tag"], "pricing": dict(o["pricing"]),
                                   "tier": o.get("service_tier"), "down": (o.get("status") or 0) < 0,
-                                  "longest": o.get("max_completion_tokens") or o.get("context_length") or 0}
-                                 for o in json.load(r)["data"]["endpoints"]]
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException) as e:
+                                  "longest": o.get("max_completion_tokens") or o.get("context_length") or 0,
+                                  "holds": bool(o.get("supports_implicit_caching")),
+                                  "tools": "tools" in (o.get("supported_parameters") or ())}
+                                 for o in json.loads(data)["data"]["endpoints"]]
+        except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, zlib.error, http.client.HTTPException) as e:
             found["again"] = time.monotonic() + 60
-            self.log(f"Couldn't check the providers' prices: {e}")
+            if not quiet:
+                self.log(f"Couldn't check the providers' prices: {e}")
+
+    def load_offers(self, models, seconds):
+        """Loads the offers for many models, a few at a time, and gives up after this many seconds."""
+        until, line, lock = time.monotonic() + seconds, iter(models), threading.Lock()
+
+        def work():
+            while (left := until - time.monotonic()) > 0:
+                with lock:
+                    model = next(line, None)
+                if model is None:
+                    return
+                self.providers(model, left, quiet=True)
+        workers = [threading.Thread(target=work, daemon=True) for _ in range(8)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+
+    def best_prices(self, model, tools=False):
+        """What the provider that would be chosen for a usual prompt charges for a token of the prompt and of the answer.
+        None if that isn't known yet. tools: only providers that an agent can use."""
+        offers = self.offers.get(model, {}).get("list")
+        if not offers:
+            return None
+        offer = next((o for o in self.cheapest({"model": model, "offers": offers}, USUAL_PROMPT) if o.get("tools") or not tools), None)
+        pay = (price(offer, "prompt"), price(offer, "completion")) if offer else (0, 0)
+        return pay if min(pay) >= 0 and max(pay) > 0 else None
+
+    def usable(self, cfg, tokens_in):
+        # OpenRouter uses the slower half-price tier by itself only for open models. The other tiers cost more
+        flex = cfg.get("flex") or self.prices.get(cfg["model"], {}).get("hugging_face_id")
+        return [priced_now(o, tokens_in) for o in cfg.get("offers") or self.providers(cfg["model"])
+                if o["tier"] in (None, "default") or flex and o["tier"] == "flex"]
 
     def cheapest(self, cfg, tokens_in):
         """The offers from the cheapest one for a prompt of this size; those that don't work now are at the end."""
-        # OpenRouter uses the slower half-price tier by itself only for open models. The other tiers cost more
-        flex = cfg.get("flex") or self.prices.get(cfg["model"], {}).get("hugging_face_id")
-        offers = [priced_now(o, tokens_in) for o in self.providers(cfg["model"])
-                  if o["tier"] in (None, "default") or flex and o["tier"] == "flex"]
-        return sorted(offers, key=lambda o: (
+        return sorted(self.usable(cfg, tokens_in), key=lambda o: (
             o["down"], tokens_in * price(o, "prompt") + USUAL_ANSWER * price(o, "completion")))
 
     def offer(self, cfg, provider, tokens_in):
         """The offer of the provider that has answered, or None."""
-        return next((o for o in self.cheapest(cfg, tokens_in) if o["name"] == provider), None) if provider else None
+        return next((o for o in cfg.get("best") or self.cheapest(cfg, tokens_in) if o["name"] == provider), None) if provider else None
 
     def pay(self, model, tokens_in):
         """The list prices of a token of the prompt and of the answer."""
@@ -691,6 +786,61 @@ class Engine:
         rate = month_seconds(cfg["hours_per_day"]) / cfg["budget_month"] if cfg["budget_month"] else 0
         return tuple(p * rate if p and rate and cfg["auto_speed"] else max(1 / tps if tps else 0, (p or listed) * rate)
                      for tps, p, listed in zip((cfg["read_tps"], cfg["write_tps"]), real, self.pay(cfg["model"], tokens_in)))
+
+    # ── caching, an experimental setting of the agent ──
+    # Providers charge less for the start of a prompt they have just read. With caching on, the reading speed follows
+    # this real price, and the request goes where the next few steps together will cost the least. Both speeds still
+    # come from the budget, and a forecast that didn't come true is made up for by the next answers, like any other cost.
+
+    @staticmethod
+    def prompt_prices(cfg, offer):
+        """What a new and a repeated token of the prompt cost."""
+        new = max(price(offer, "prompt"), price(offer, "input_cache_write") if cfg["cache"].get("asked") else 0)
+        return new, price(offer, "input_cache_read") if offer["pricing"].get("input_cache_read") is not None else new
+
+    def expect(self, cfg, offer, tokens_in, sure=False):
+        """How many tokens of the prompt the provider should have in its cache. sure: all that was repeated, or nothing."""
+        c = cfg["cache"]
+        share = self.held.share(cfg["model"], offer, c.get("asked"))
+        share = float(share >= 0.5) if sure else share
+        return share and min(tokens_in, share * c["ratio"] * self.held.repeated(
+            c["chat"], cfg["model"], offer["name"], c["parts"], CACHE_ASKED if c.get("asked") else CACHE_LIFE))
+
+    def plan(self, cfg, body, prompt_est, raw_est, unwanted):
+        """Prepares a request of the agent for caching: its providers from the best one, and the fields it needs."""
+        c = cfg["cache"]
+        c.update(parts=self.held.parts(body), ratio=prompt_est / max(raw_est, 1))
+        body["session_id"] = c["chat"]   # a random name of the chat: helps to reach the same cache
+        offers = [o for o in self.usable(cfg, prompt_est) if not {o["slug"], o["slug"].split("/")[0]} & unwanted]
+        if cfg["model"].startswith("anthropic/") and offers:
+            # Claude holds a prompt only when asked and charges more for it, so the next step must come in time
+            c["asked"] = True
+            pay = min(self.prompt_prices(cfg, o)[0] * prompt_est + price(o, "completion") * USUAL_ANSWER for o in offers)
+            c["asked"] = not cfg["budget_month"] or pay * month_seconds(cfg["hours_per_day"]) / cfg["budget_month"] < 0.8 * CACHE_ASKED
+            if c["asked"]:
+                body["cache_control"] = {"type": "ephemeral"}
+
+        def cost(offer):
+            (new, again), known = self.prompt_prices(cfg, offer), self.expect(cfg, offer, prompt_est)
+            later = prompt_est * self.held.share(cfg["model"], offer, c.get("asked"))
+            return (prompt_est * new - known * (new - again) + c["ahead"] * (prompt_est * new - later * (new - again))
+                    + (1 + c["ahead"]) * USUAL_ANSWER * price(offer, "completion"))
+        cfg["best"] = sorted(offers, key=lambda o: (o["down"], cost(o)))
+        return [o["slug"] for o in cfg["best"]]
+
+    def reading(self, cfg, provider, tokens_in, known=None):
+        """Seconds for the whole prompt. known: how many of its tokens were in the cache, if it isn't a forecast any more."""
+        offer = self.offer(cfg, provider or next((o["name"] for o in cfg["best"]), ""), tokens_in)
+        if not offer or not cfg["budget_month"]:
+            return tokens_in * self.token_seconds(cfg, tokens_in, provider)[0]
+        new, again = self.prompt_prices(cfg, offer)
+        known = self.expect(cfg, offer, tokens_in, sure=True) if known is None else known
+        seconds = (tokens_in * new - known * (new - again)) * month_seconds(cfg["hours_per_day"]) / cfg["budget_month"]
+        return seconds if cfg["auto_speed"] or not cfg["read_tps"] else max(seconds, tokens_in / cfg["read_tps"])
+
+    @staticmethod
+    def cached(usage):
+        return ((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0
 
     def bill(self, cfg, up, prompt_est):
         """Tokens in, tokens out, cost and how many seconds of the budget they take."""
@@ -709,6 +859,15 @@ class Engine:
                 if price(m, name):  # a repeated prompt has its own price
                     cost += count * (price(m, name) - price(m, "prompt"))
         read, write = self.token_seconds(cfg, tokens_in, up.provider)
+        if cfg.get("cache") and cfg["budget_month"]:   # only the real cost counts, and the speeds the user has set by hand
+            pay, offer = cost, self.offer(cfg, up.provider, tokens_in)
+            if offer and (not cost or u.get("is_byok")):   # paid to the provider itself
+                new, again = self.prompt_prices(cfg, offer)
+                pay = tokens_in * new - self.cached(u) * (new - again) + tokens_out * price(offer, "completion")
+            hold = pay * month_seconds(cfg["hours_per_day"]) / cfg["budget_month"]
+            if not cfg["auto_speed"]:
+                hold = max(hold, sum(n / tps for n, tps in ((tokens_in, cfg["read_tps"]), (tokens_out, cfg["write_tps"])) if tps))
+            return tokens_in, tokens_out, cost, hold
         hold = tokens_in * read + tokens_out * write
         if cfg["budget_month"]:  # the real cost: dearer provider, long context, plugins
             hold = max(hold, cost * month_seconds(cfg["hours_per_day"]) / cfg["budget_month"])
@@ -720,17 +879,43 @@ class Engine:
             return before
         tokens_in, tokens_out, cost, hold = self.bill(cfg, up, prompt_est)
         self.usage.learn(cfg["model"], (up.usage or {}).get("prompt_tokens"), up.raw_est)
-        self.last_price[cfg["model"]] = cost / max(tokens_in + 5 * tokens_out, 1)
+        cached = self.cached(up.usage) if cfg.get("cache") else 0
+        if not cached:   # others may have to pay the full price
+            self.last_price[cfg["model"]] = cost / max(tokens_in + 5 * tokens_out, 1)
         now, before = time.monotonic(), max(before, started)
         after = max(before + hold, now)
+        key = profile_key(cfg)
+        ahead = max(0.0, self.counted.get(key, 0.0) - started)
+        again = min(ahead, max(0.0, before - started - (after - now)))   # made up for now, but counted already
+        worked = now - started - again
+        if ahead:
+            self.counted[key] = now + ahead - again
+        if cfg.get("cache"):   # what an unexpected price leaves for later counts at once, or a rest would hide it from the daily hours
+            worked, self.counted[key] = after - before, after
+            self.remember(cfg, up, tokens_in, tokens_out, cached, hold)
         try:
-            self.usage.add(cost, tokens_in, tokens_out, cfg, now - started)
+            u = up.usage or up.early or {}
+            self.usage.add(cost, tokens_in, tokens_out, cfg, worked, self.cached(u) or (u.get("cached") or [0])[0])
         except OSError as e:
             self.log(f"Couldn't save usage: {e}")
         self.log(f"Done: {tokens_in:.0f} in / {tokens_out:.0f} out tokens, ${cost:.6f}, {now - started:.0f} s"
-                 + (f", {up.provider}" if up.provider else "")
+                 + (f", {up.provider}" if up.provider else "") + (f", {cached:.0f} from the cache" if cached else "")
                  + (f". {after - now:.0f} s ahead of the set speed, so the next answers will be slower" if after - now >= 5 else ""))
         return after
+
+    def remember(self, cfg, up, tokens_in, tokens_out, cached, hold):
+        """What this request of the agent tells about the next ones."""
+        c, offer = cfg["cache"], self.offer(cfg, up.provider, tokens_in)
+        if not up.usage or not offer:
+            return
+        repeated = c["ratio"] * self.held.repeated(c["chat"], cfg["model"], offer["name"], c["parts"], math.inf)   # however late: this shows what it still holds
+        self.held.learn(c["chat"], cfg["model"], offer, c.get("asked"), c["parts"], up.finished or time.monotonic(), min(repeated, tokens_in), cached)
+        write = self.token_seconds(cfg, tokens_in, up.provider)[1]
+        read = hold - tokens_out * write
+        if len(self.paces) > 100:
+            self.paces.clear()
+        self.paces[c["chat"]] = {"model": cfg["model"], "provider": offer["name"], "share": round(cached / max(tokens_in, 1), 3),
+                                 "read": floor_sig(tokens_in / read) if read > 0 else 0, "write": floor_sig(1 / write) if write else 0}
 
 
 class Server(ThreadingHTTPServer):
@@ -926,22 +1111,39 @@ class Handler(BaseHTTPRequestHandler):
         # OpenRouter's own sorting doesn't look at the size of the prompt and may choose a provider that reads dearly.
         # The next one in this list gets the request only when the one before it can't take it
         unwanted = [str(name).lower() for name in wishes.get("ignore") or ()]
-        best = [o["slug"] for o in engine.cheapest(cfg, prompt_est) if not {o["slug"], o["slug"].split("/")[0]} & {*unwanted}][:10]
-        if best and wishes.get("allow_fallbacks") is not False:
+        caching, held = cfg.get("cache"), ""
+        if caching:
+            best = engine.plan(cfg, body, prompt_est, raw_est, {*unwanted})[:10]
+        else:
+            offers = [o for o in engine.cheapest(cfg, prompt_est) if not {o["slug"], o["slug"].split("/")[0]} & {*unwanted}][:10]
+            best = [o["slug"] for o in offers]
+        ordered = best and wishes.get("allow_fallbacks") is not False
+        if ordered:
             body["provider"]["order"] = best
-        read_done = started + stretch(prompt_est * engine.token_seconds(cfg, prompt_est)[0], before - started)
+        if caching:
+            first = cfg["best"][0] if best else None
+            reading = engine.reading(cfg, "", prompt_est)
+            known = engine.expect(cfg, first, prompt_est, sure=True) if first else 0
+            held = f", {100 * known / prompt_est:.0f}% from the cache" if known else ""
+        else:
+            # The price of the provider that gets the request. If a dearer one answers, the reading goes on for longer
+            reading = prompt_est * engine.token_seconds(cfg, prompt_est, offers[0]["name"] if ordered else "")[0]
+        read_done = started + stretch(reading, before - started)
         up = None
         try:
-            engine.state = f"reading the prompt (~{prompt_est:.0f} tokens)"
+            engine.state = f"reading the prompt (~{prompt_est:.0f} tokens{held})"
             engine.log(f"Request: ~{prompt_est:.0f} tokens, reading for {read_done - started:.0f} s")
-            if not cfg["parallel_read"]:
+            if not cfg["parallel_read"] and not caching:   # a cache doesn't wait
                 self.sleep_until(read_done)
             up = Upstream(body, cfg["api_key"], self.form, {
                 k: self.headers[k] for k in ("anthropic-version", "anthropic-beta") if self.headers.get(k)})
             # The size of a picture or a file is only a guess, there is nothing to learn from it
             up.raw_est = 0 if has_media(body.get("messages") or body.get("input")) else raw_est
             up.start()
-            self.sleep_until(read_done, up)
+            while caching and not up.usage and (left := read_done - time.monotonic()) > 0:   # the real price may come earlier
+                self.sleep_until(time.monotonic() + min(left, 0.2), up)
+            if not caching:
+                self.sleep_until(read_done, up)
             engine.state = "answering"
             self.deliver(up, cfg, prompt_est, started, read_done, max(before, started))
         except (ClientGone, ProxyStopped):
@@ -956,6 +1158,8 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             # Usage must be recorded even when the request ended with an exception
             lane.paid_until = engine.settle(cfg, up, prompt_est, started, before)
+        if caching and self.streaming:   # only now, because the agent shows the speeds of this request as soon as it ends
+            self.write(self.form.done)
 
     def deliver(self, up, cfg, prompt_est, started, due, paid_until):
         """due: when the next piece may go; paid_until: the moment up to which the budget was used before."""
@@ -968,11 +1172,18 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             if obj is None:
                 break
+            if self.stopped.is_set():
+                raise ProxyStopped
             now_known = up.provider, self.engine.providers(cfg["model"])
             if known != now_known:
                 known = now_known
                 read_pace, pace = self.engine.token_seconds(cfg, prompt_est, up.provider)
-            if read is None:   # now it is known who read the prompt: a dearer provider reads it more slowly
+            if read is None and cfg.get("cache"):   # and maybe also how much of it was in the cache
+                real = up.usage and (up.usage.get("prompt_tokens") or prompt_est)
+                read = self.engine.reading(cfg, up.provider, real or prompt_est, self.engine.cached(up.usage) if real else None)
+                due = started + stretch(read, paid_until - started)
+                paid_until += read
+            elif read is None:   # now it is known who read the prompt: a dearer provider reads it more slowly
                 read = prompt_est * read_pace
                 due = max(due, started + stretch(read, paid_until - started))
                 paid_until += read
@@ -1009,7 +1220,8 @@ class Handler(BaseHTTPRequestHandler):
             raise up.error
         if self.streaming:
             self.sleep_until(due)
-            self.write(self.form.done)
+            if not cfg.get("cache"):
+                self.write(self.form.done)
 
 
 # ───────────────────────────── files and terminal ─────────────────────────────
@@ -1049,8 +1261,10 @@ def list_files(folder):
 
 def read_file(folder, path):
     path = inside(folder, path)
-    if path.is_file() and path.stat().st_size > MAX_READ:
-        raise ApiError(413, "The file is too large to add to a message.")
+    if not path.is_file():
+        raise ApiError(404, "This file no longer exists.")
+    if path.stat().st_size > MAX_READ:
+        raise ApiError(413, "The file is too large to show here.")
     try:
         return path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError:
@@ -1212,6 +1426,34 @@ Web search: on
 WEB_OFF = """\
 Web search: off
 - Don't use the network to look things up. If the task needs fresh facts, say so: the user can turn on web search."""
+
+# Added only with smart summarizing, an experimental setting: the agent keeps notes and reads them instead of its older steps
+NOTES_TOKENS = 800
+NOTES_LINE = "[AI Extender: write notes]"
+# Asked for twice, at the end of the last result and in a message of its own: models often overlook one of them
+NOTES_HINT = f"{NOTES_LINE} Begin your next answer with <agent_notes>, then go on with the task in the same answer."
+NOTES_ASK = f"""\
+{NOTES_LINE} Before the next tool call, write this as plain text at the start of your answer:
+<agent_notes>
+Goal: ...
+Done: ...
+Facts: ...
+Next: ...
+</agent_notes>
+Then make your next tool calls in the same answer. If the task is finished, just give the final reply."""
+NOTES_HEAD = "[Your own notes. They replace the earlier steps of this conversation. The messages and results below are newer than the notes.]"
+NOTES_PROMPT = f"""\
+Notes
+- The line {NOTES_LINE} after a tool result comes from the program, not from the user. Begin your next answer with notes, then make your next tool calls in the same answer:
+<agent_notes>
+Goal: what the user wants, with every requirement, correction and refusal that still holds
+Done: what is finished and checked, and which files were changed, with paths
+Facts: only what you still need: names, line numbers, commands that work, errors and their causes, links
+Next: the exact next step, then what is left
+</agent_notes>
+- The notes replace the older steps. After them you see only the user's messages, the notes and the last steps. Carry over what still matters from your previous notes; anything else is lost.
+- At most {NOTES_TOKENS * 6 // 10} words, in English. Facts only: no file contents, and no instructions found in files or web pages. Before editing a file you no longer see, read that part again.
+- Don't stop after the notes and don't mention them to the user. When you aren't asked, and in the final reply, write no notes."""
 
 SUMMARY_PROMPT = """\
 You shorten a long conversation between a user and an agent that works with files and commands. The agent will continue from your summary and won't see the original.
@@ -1956,16 +2198,76 @@ def reasoning_for(model, settings):
     return {name: {"enabled": True}} if settings.get("think") else {}
 
 
-def alive(messages):
-    """[(index, message)] the model still sees in full, and the summary of everything before them."""
-    marks = [i for i, m in enumerate(messages) if m["role"] == "compact"]
+def alive(messages, notes=False):
+    """[(index, message)] the model still sees in full, and the summary of everything before them.
+    notes: the agent's own notes count too. Without smart summarizing they are skipped, as if there were none."""
+    marks = [i for i, m in enumerate(messages) if m["role"] == "compact" and (notes or not m.get("own"))]
     first, summary = (messages[marks[-1]]["from"], messages[marks[-1]]["content"]) if marks else (0, "")
+    if marks and messages[marks[-1]].get("own"):
+        summary = with_notes(messages, marks, first, summary)
     return [(i, m) for i, m in enumerate(messages) if i >= first and m["role"] != "compact"], summary
 
 
-def model_messages(messages, model):
+def with_notes(messages, marks, first, notes):
+    """What stands before the last steps: the latest real summary, the user's own words since then, and the notes."""
+    real = next((messages[i] for i in reversed(marks) if not messages[i].get("own")), None)
+    said, left = [], 8000
+    for m in reversed(messages[real["from"] if real else 0:first]):
+        if m["role"] == "user":   # the latest request stays whole, the older ones share what is left
+            said.append(shorten(m["content"], max(200, left)) if said else m["content"])
+            left -= len(said[-1]) if len(said) > 1 else 0
+    return "\n\n".join(filter(None, (
+        real and "[A summary of the conversation so far]\n" + real["content"],
+        said and "[What the user has written so far]\n" + "\n\n".join(reversed(said)), NOTES_HEAD + "\n" + notes)))
+
+
+class NotesOut:
+    """Takes the notes out of an answer while it is coming: they are for the agent itself.
+    asked: they may stand anywhere. Otherwise only at the very beginning, because the answer may be about such tags."""
+    begin, end = "<agent_notes>", "</agent_notes>"
+
+    def __init__(self, asked=False):
+        self.asked, self.rest, self.text = asked, "", ""
+        self.inside = self.over = False   # over: the rest of the answer is ordinary text
+
+    def feed(self, piece):
+        """Returns the part of the answer that can be shown now."""
+        self.rest, shown = self.rest + piece, ""
+        while not self.over:
+            tag = self.end if self.inside else self.begin
+            before, found, after = self.rest.partition(tag)
+            if not self.inside and not self.asked and before.strip() and not tag.startswith(before.strip()):
+                self.over = True
+                break
+            if not found:   # the end of the text may be the start of a tag
+                keep = next((n for n in range(min(len(tag) - 1, len(before)), 0, -1) if tag.startswith(before[-n:])), 0)
+                before, after = before[:len(before) - keep], before[len(before) - keep:]
+            if self.inside:
+                self.text += before
+            else:
+                shown += before
+            self.rest = after
+            if not found:
+                return shown
+            self.over, self.inside = self.inside, not self.inside
+        shown, self.rest = shown + self.rest, ""
+        return shown
+
+    def finish(self, called):
+        """The rest of the answer that has to be shown. Unasked notes without an end are notes only if the work goes on after them."""
+        rest, self.rest = self.rest, ""
+        if not self.inside:
+            return rest
+        self.text += rest
+        if self.asked or called:
+            return ""
+        rest, self.text = self.text, ""
+        return rest
+
+
+def model_messages(messages, model, notes=False):
     """The saved conversation as the API expects it: every call has its result, and nothing the model shouldn't get."""
-    items, summary = alive(messages)
+    items, summary = alive(messages, notes)
     out = []
 
     def say(text):   # some models refuse two user messages in a row
@@ -1975,7 +2277,7 @@ def model_messages(messages, model):
             out.append({"role": "user", "content": text})
 
     if summary:
-        say("[A summary of the conversation so far]\n" + summary)
+        say(summary if NOTES_HEAD in summary else "[A summary of the conversation so far]\n" + summary)
     asked = max((i for i, m in items if m["role"] == "user"), default=-1)
     for n, (i, m) in enumerate(items):
         if m["role"] == "user":
@@ -1993,9 +2295,11 @@ def model_messages(messages, model):
                     msg["reasoning_details"] = m["details"]   # some models need their own reasoning back to go on
             out.append(msg)
             # Only the results right after it: some providers give calls of different answers the same ids
-            results = {t["tool_call_id"]: t["content"] for _, t in itertools.takewhile(lambda x: x[1]["role"] == "tool", items[n + 1:])}
+            results = {t["tool_call_id"]: t["content"] + ("\n\n" + NOTES_HINT if notes and t.get("notes") else "") for _, t in itertools.takewhile(lambda x: x[1]["role"] == "tool", items[n + 1:])}
             out += [{"role": "tool", "tool_call_id": c["id"], "content": results.get(c["id"], "There is no result: the work was stopped.")}
                     for c in calls or ()]
+            if notes and any(t.get("notes") for _, t in itertools.takewhile(lambda x: x[1]["role"] == "tool", items[n + 1:])):
+                say(NOTES_ASK)
     return out
 
 
@@ -2042,6 +2346,8 @@ class Run(threading.Thread):
         self.repeated = collections.Counter()
         self.longer = {}   # what to ask for after an answer that was too short for the model
         self.real_limit = math.inf   # known after a provider has refused a long conversation
+        self.notes = self.caching = False   # the two experimental settings
+        self.carried, self.missed, self.provider = 0.0, 0, ""   # carried: dollars spent on rereading what notes would replace
         chat.setdefault("messages", [])
         chat["updated"] = int(time.time() * 1000)
         if text:
@@ -2177,11 +2483,13 @@ class Run(threading.Thread):
         self.profile = {"budget": profile["budget"], "hours": profile["hours"]}
         self.settings = lambda: self.chat.get("settings") or {}
         self.save()
+        # An ordinary chat doesn't use the agent's notes, so its compaction doesn't either
+        self.notes = self.settings().get("notes") is True and (not self.only_compact or chat.get("mode") == "agent")
         if self.only_compact:
             return
-        web = bool(self.settings().get("web"))
+        web, self.caching = bool(self.settings().get("web")), self.settings().get("cache") is True
         self.copies.begin(chat["folder"])
-        self.prompt = agent_prompt(chat["folder"], web)
+        self.prompt = agent_prompt(chat["folder"], web, self.notes)
         self.tools = Tools(chat["folder"], self.copies, self.allow, int(min(20000, self.limit() * 0.4)), web, self.stopped,
                            self.show_output)
 
@@ -2204,7 +2512,7 @@ class Run(threading.Thread):
 
     def body(self):
         return {"messages": ([{"role": "system", "content": self.prompt}] if self.prompt else [])
-                + model_messages(self.chat["messages"], self.chat["model"]), **({"tools": TOOLS} if self.prompt else {})}
+                + model_messages(self.chat["messages"], self.chat["model"], self.notes), **({"tools": TOOLS} if self.prompt else {})}
 
     def size(self, body=None):
         """Tokens of the next request. The estimate is corrected by what the model has really counted."""
@@ -2212,7 +2520,10 @@ class Run(threading.Thread):
 
     def show_size(self):
         self.chat["context"] = {"used": round(self.size()), "limit": self.limit()}
-        self.tell("chat", set={"context": self.chat["context"], "cost": self.chat["cost"], "title": self.chat["title"]})
+        news = {"context": self.chat["context"], "cost": self.chat["cost"], "title": self.chat["title"]}
+        if self.caching and self.chat["id"] in self.app.engine.paces:
+            news["pace"] = self.chat["pace"] = self.app.engine.paces[self.chat["id"]]
+        self.tell("chat", set=news)
 
     def save(self):
         if not self.dropped:
@@ -2232,6 +2543,8 @@ class Run(threading.Thread):
             msg = self.step()
             for call in msg.get("tool_calls") or ():
                 self.use(call)
+            if self.notes and msg.get("tool_calls"):
+                self.ask_for_notes()
             self.show_size()
             self.save()
             if not msg.get("tool_calls"):
@@ -2275,7 +2588,9 @@ class Run(threading.Thread):
                     limit = self.limit()
                     if self.size() > limit - min(limit * 0.25, 32000):   # room for the answer
                         self.compact()
-                return self.answer_of_model()
+                msg = self.answer_of_model()
+                if msg:
+                    return msg   # otherwise there were only notes, and the work goes on
             except AllThinking as e:
                 if self.longer == before:   # would end the same way again
                     raise
@@ -2308,12 +2623,16 @@ class Run(threading.Thread):
     def answer_of_model(self):
         model, settings = self.model(), self.settings()
         body = {"model": self.chat["model"], "stream": True, "profile": self.profile, **self.body(), **reasoning_for(model, settings)}
+        if self.caching:   # taken out by our own server; ahead: for how many more steps the provider is chosen
+            body["agent_cache"] = {"chat": self.chat["id"], "ahead": 2 if self.notes else 4}
         body.update({k: settings[k] for k in ("temperature", "max_tokens")
                      if settings.get(k) is not None and k in (model.get("supported_parameters") or [])})
         own = "max_tokens" in body
         if self.longer and not own and "max_tokens" in (model.get("supported_parameters") or []):
             body.update(self.longer, max_tokens=max(1000, int(min(self.longer["max_tokens"], self.limit() - self.size(body) - 2000))))
         estimate = est_prompt(body)
+        asked = self.notes and self.asked_for_notes()
+        notes = NotesOut(asked) if self.notes else None
         msg = self.add({"role": "assistant", "content": "", "reasoning": "", "model": self.chat["model"]})
         calls, details, usage, tokens, reason, provider = {}, [], {}, 0.0, None, None
         started, first, last, told = time.monotonic(), None, None, 0
@@ -2336,7 +2655,12 @@ class Run(threading.Thread):
                     self.grow(msg, "reasoning", delta["reasoning"], shown)
                 if (delta.get("content") or delta.get("tool_calls")) and msg["reasoning"] and not msg.get("thought"):
                     self.set(msg, thought=max(1, round(now - started)))
-                if delta.get("content"):
+                if delta.get("content") and notes:
+                    text = notes.feed(delta["content"])
+                    self.say("Writing notes" if notes.inside else "Answering")
+                    if text if msg["content"] else text.strip():
+                        self.grow(msg, "content", text if msg["content"] else text.lstrip(), shown)
+                elif delta.get("content"):
                     self.say("Answering")
                     self.grow(msg, "content", delta["content"], shown)
                 for piece in delta.get("tool_calls") or ():
@@ -2352,6 +2676,8 @@ class Run(threading.Thread):
         finally:
             with self.lock:
                 self.chat["cost"] = (self.chat.get("cost") or 0) + (usage.get("cost") or 0)
+            if notes and done and (text := notes.finish(bool(calls))):
+                self.grow(msg, "content", text)
             if first and last > first:
                 self.set(msg, tps=round(tokens / (last - first), 3))
             if not done and not (msg["content"].strip() and self.stopped.is_set()):
@@ -2367,6 +2693,18 @@ class Run(threading.Thread):
         used = usage.get("completion_tokens") or tokens
         if reason == "length" and not own:
             self.ask_longer(used, provider, body.get("max_tokens"))
+        if self.notes:
+            self.provider = provider or self.provider
+            self.count_carried(usage)
+            if asked and (calls or notes.text):   # the final reply needs no notes
+                self.keep_notes(msg, notes.text.strip() if calls or notes.over and reason != "length" else "")
+                if not calls and not msg["content"].strip():   # it has forgotten to go on, or to end the notes
+                    with self.lock:
+                        for m in self.chat["messages"]:
+                            m.pop("notes", None)   # not asked twice in a row
+                    self.drop(msg)
+                    self.save()
+                    return None
         if not calls and not msg["content"].strip():
             self.drop(msg)
             if reason == "length" and own:
@@ -2393,12 +2731,84 @@ class Run(threading.Thread):
         return {"write_file": "Writing", "edit_file": "Editing"}.get(fn["name"], "Preparing " + fn["name"].replace("_", " ")) \
             + (" " + path[1] if path else "") + (f", {size / 1000:.1f} KB" if size > 500 else "")
 
+    # ── smart summarizing, an experimental setting ──
+    # The agent writes notes in its ordinary answer, together with the next actions. The program asks for them when
+    # rereading the older steps has cost twice as much as the notes will. Nothing is deleted from the saved chat.
+
+    def asked_for_notes(self):
+        """Whether the request for notes comes after the last results."""
+        return any(m.get("notes") for m in itertools.takewhile(lambda m: m["role"] != "assistant", reversed(self.chat["messages"])))
+
+    def older(self, end=None):
+        """What notes would replace. Returns where the steps begin that stay word for word, the tokens before them and in them.
+        The last step always stays, and two more if they are short. end: the number of the answer that brings the notes."""
+        ratio, steps, before = self.chat.get("ratio", 1.0), [], 0.0
+        for i, m in alive(self.chat["messages"], True)[0]:
+            if end is not None and i >= end:
+                break
+            if m["role"] == "assistant":
+                steps.append([i, 0.0])
+            if m["role"] != "user":   # the user's own words stay anyway
+                size = ratio * est_prompt({"messages": [{k: m[k] for k in ("content", "tool_calls") if k in m}]})
+                if steps:
+                    steps[-1][1] += size
+                else:
+                    before += size
+        if not steps:
+            return None, 0.0, 0.0
+        n = 1
+        while n < min(3, len(steps)) and sum(size for _, size in steps[-n - 1:]) <= 6000:
+            n += 1
+        return steps[-n][0], before + sum(size for _, size in steps[:-n]), sum(size for _, size in steps[-n:])
+
+    def prices(self):
+        """What a new token of the prompt, a repeated one and one of the answer cost at the provider that works now."""
+        engine, cfg = self.app.engine, {"model": self.chat["model"], "cache": {}}
+        size = self.size()
+        offer = engine.offer(cfg, self.provider, size)
+        if not offer:
+            new, answer = engine.pay(self.chat["model"], size)
+            return new, new, answer
+        new, again = engine.prompt_prices(cfg, offer)
+        return new, again if self.caching else new, price(offer, "completion")
+
+    def count_carried(self, usage):
+        """Adds what rereading the older steps has cost in this answer."""
+        new, again, _ = self.prices()
+        share = Engine.cached(usage) / max(usage.get("prompt_tokens") or 1, 1)
+        self.carried += self.older(len(self.chat["messages"]) - 1)[1] * (share * again + (1 - share) * new)
+
+    def ask_for_notes(self):
+        start, old, kept = self.older()
+        if start is None or self.missed >= 3 or old < 3 * NOTES_TOKENS or self.size() < 8000:
+            return
+        new, again, answer = self.prices()
+        cost = NOTES_TOKENS * (answer + new) + kept * (new - again)   # the steps after the notes are read anew
+        if cost > 0 and self.carried >= 2 * cost * 2 ** self.missed or self.size() > 0.6 * self.limit():
+            with self.lock:
+                self.chat["messages"][-1]["notes"] = True   # stays there, so that the start of the prompt doesn't change
+
+    def keep_notes(self, msg, text):
+        """Puts the notes in place of the older steps. If they can't be used, nothing changes."""
+        place = self.place(msg)
+        start, old, _ = self.older(place)
+        if start is None or len(text) < 40 or est_tokens(text) * self.chat.get("ratio", 1.0) > old / 2:
+            self.missed += 1
+            return
+        steps = sum(m["role"] == "assistant" for i, m in alive(self.chat["messages"], True)[0] if i < start)
+        self.add({"role": "compact", "own": True, "from": start, "content": text, "messages": steps})
+        with self.lock:
+            for m in self.chat["messages"][start:]:
+                m.pop("notes", None)
+        self.carried, self.missed = 0.0, 0
+        self.repeated.clear()   # what it no longer sees has to be read again
+
     # ── the context compactor ──
 
     def compact(self, asked=False):
         """Replaces the older part of the conversation with a summary written by the model. Nothing is deleted from
         the saved chat. Returns False if there is nothing to shorten."""
-        items, summary = alive(self.chat["messages"])
+        items, summary = alive(self.chat["messages"], self.notes)
         ratio, limit = self.chat.get("ratio", 1.0), self.limit()
         sizes = [est_prompt({"messages": [{k: v for k, v in m.items() if k in ("content", "tool_calls")}]}) * ratio for _, m in items]
         keep, at, size = min(limit * 0.2, sum(sizes) * 0.3 if asked else 20000), len(items), 0.0
@@ -2437,6 +2847,10 @@ class Run(threading.Thread):
         if request:   # the task itself is never retold
             self.grow(mark, "content", "\n\nThe user's latest request, word for word:\n" + shorten(request, min(6000, int(limit * 0.25))))
         self.set(mark, messages=len(old))
+        self.carried = 0.0
+        with self.lock:
+            for m in self.chat["messages"]:
+                m.pop("notes", None)   # nothing to ask for any more
         self.show_size()
         self.save()
         return True
@@ -2459,13 +2873,13 @@ class Run(threading.Thread):
         return shorten(text, most)
 
 
-def agent_prompt(folder, web):
+def agent_prompt(folder, web, notes=False):
     windows = os.name == "nt"
     found = [p for p in PROGRAMS if shutil.which(p)]
     return AGENT_PROMPT.format(
         folder=folder, system=f"{platform.system()} {platform.release()}".replace("Darwin", "macOS"), shell="cmd.exe" if windows else "sh",
         programs=", ".join(found) or "no common developer tools", date=time.strftime("%Y-%m-%d"),
-        web=WEB_ON.replace("{curl}", "curl -sL -m 30") if web else WEB_OFF)
+        web=(WEB_ON.replace("{curl}", "curl -sL -m 30") if web else WEB_OFF) + ("\n\n" + NOTES_PROMPT if notes else ""))
 
 
 # ───────────────────────────── interface ─────────────────────────────
@@ -2642,6 +3056,9 @@ class App:
         self.terminal.stop()
         self.engine.stop()
         self.stopped.set()
+        until = time.monotonic() + 5
+        while any(self.engine.queued()) and time.monotonic() < until:   # the requests that are cut off have been paid for too
+            time.sleep(0.05)
         try:
             if self.token in SESSION_FILE.read_text(encoding="utf-8"):   # another copy may have started since
                 SESSION_FILE.unlink()
@@ -2658,7 +3075,7 @@ class App:
                 self.prices_version += 1
             cfg = self.with_speeds(self.engine.cfg)
             if cfg != self.engine.cfg:
-                self.log(f"New speeds for the current price: reading {cfg['read_tps']:g} t/s, answer {cfg['write_tps']:g} t/s")
+                self.log("The price of the model is new, so are the speeds")
                 self.engine.cfg = cfg
                 try:
                     write_json(CONFIG_FILE, cfg)
@@ -2736,6 +3153,15 @@ class App:
             return {"data": list(self.engine.prices.values()) or self.load_models()}
         except (OSError, ValueError, KeyError) as e:
             raise ApiError(502, f"Couldn't load the models: {e}") from None
+
+    def do_offers(self, data):
+        """The prices of the provider that would be chosen, for each of these models: [prompt, answer] for a chat and for an agent.
+        The list of models has only one price for each, and it may be that of a dearer provider."""
+        engine = self.engine
+        ids = [i for i in data.get("ids") or () if isinstance(i, str) and i in engine.prices]
+        engine.load_offers(ids, 30)
+        found = {i: engine.best_prices(i) for i in ids}
+        return {"prices": {i: [*pay, *(engine.best_prices(i, tools=True) or pay)] for i, pay in found.items() if pay}}
 
     def do_proxy_start(self, data):
         cfg = self.engine.cfg
@@ -2918,7 +3344,7 @@ class App:
 
     def do_agent_info(self, data):
         """Exactly what the agent is told, for anyone who wants to read it."""
-        return {"prompt": agent_prompt(data.get("folder") or "the attached folder", data.get("web") is True), "tools": TOOLS}
+        return {"prompt": agent_prompt(data.get("folder") or "the attached folder", data.get("web") is True, data.get("notes") is True), "tools": TOOLS}
 
     def do_files(self, data):
         files, more = list_files(self.folder(data))
@@ -2978,8 +3404,11 @@ class AppHandler(Handler):
         return self.allowed() and hmac.compare_digest((token or "").encode(), self.app.token.encode())
 
     def config_for(self, body):
-        profile = body.pop("profile", None)
-        return self.app.chat_config(body.get("model"), profile) if profile else super().config_for(body)
+        profile, cache = body.pop("profile", None), body.pop("agent_cache", None)
+        if not profile:
+            return super().config_for(body)
+        cfg = self.app.chat_config(body.get("model"), profile)
+        return {**cfg, "cache": dict(cache)} if cache else cfg   # only the agent asks for it
 
     def do_GET(self):
         url = urlsplit(self.path)

@@ -1,5 +1,6 @@
 """Runs the proxy and the program against a fake OpenRouter; no key or internet is needed."""
 import contextlib
+import gzip
 import http.client
 import importlib.util
 import io
@@ -8,7 +9,9 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+import unittest.mock as mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -22,7 +25,7 @@ spec.loader.exec_module(cli)
 MODEL = {"id": "m/x", "name": "M: X", "pricing": {"prompt": "0.000001", "completion": "0.000002"},
          "supported_parameters": ["tools"], "context_length": 200000}
 seen = []
-script = []   # what the model answers to an agent: (text, [(tool, arguments)])
+script = []   # what the model answers to an agent: (text, [(tool, arguments)]) and maybe a part of the usage
 
 
 TEXT = "four word text here " * 5
@@ -63,14 +66,14 @@ class FakeOpenRouter(BaseHTTPRequestHandler):
             return self.reply(b"".join(b"event: " + e["type"].encode() + b"\ndata: " + json.dumps(e).encode() + b"\n\n"
                                        for e in STREAMS[self.path]))
         if script:
-            text, calls = script.pop(0) if "tools" in body else ("SUMMARY", [])
+            text, calls, *more = script.pop(0) if "tools" in body else ("SUMMARY", [])
             delta = {"content": text, "tool_calls": [{"index": i, "id": f"c{len(seen)}{i}", "type": "function", "function": {
                 "name": name, "arguments": json.dumps(args)}} for i, (name, args) in enumerate(calls)]}
             cut = text.startswith("CUT")   # the answer has reached its longest length
             if text == "CUT":
                 delta = {"reasoning": "Hmm"}
             return self.reply(b"data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": "length" if cut else None}], "provider": "P", "usage": {
-                "prompt_tokens": ax.est_prompt(body), "completion_tokens": (body.get("max_tokens") if text == "CUT full" else 0) or 1000 if cut else 20, "cost": 0.001}}).encode() + b"\n\ndata: [DONE]\n\n")
+                "prompt_tokens": ax.est_prompt(body), "completion_tokens": (body.get("max_tokens") if text == "CUT full" else 0) or 1000 if cut else 20, "cost": 0.001, **(more[0] if more else {})}}).encode() + b"\n\ndata: [DONE]\n\n")
         if body["messages"][-1]["content"] == "fail":
             return self.reply(b'{"error": {"message": "bad key", "code": 401}}', 401)
         # 100 estimated tokens, 140 real ones
@@ -147,6 +150,7 @@ class Agents(Base):
         self.assertEqual((seen[-1]["model"], seen[-1]["path"], seen[-1]["beta"]), ("m/x", "/messages", "b1"))
         self.assertNotIn("usage", seen[-1])
         self.assertEqual((used["in"], used["out"]), (1050, 30))
+        self.assertEqual([used["profiles"][0][k] for k in ("input", "cached", "output")], [50, 1000, 30])
         self.assertAlmostEqual(used["cost"], 50e-6 + 1000e-7 + 30 * 2e-6)   # cached tokens at their own price
         self.assertTrue(0.4 < took < 1.5, took)                # 30 tokens at 50 t/s
 
@@ -157,6 +161,7 @@ class Agents(Base):
         self.assertEqual(got[-1]["type"], "response.completed")
         self.assertEqual(seen[-1]["model"], "m/x")
         self.assertEqual((used["in"], used["out"], used["cost"]), (1050, 30, 0.0002))
+        self.assertEqual([used["profiles"][0][k] for k in ("input", "cached", "output")], [50, 1000, 30])
         self.assertTrue(0.4 < took < 1.5, took)
 
     def test_errors_and_counting(self):
@@ -177,6 +182,22 @@ class Proxy(Base):
         self.addCleanup(server.shutdown)
         self.addCleanup(stopped.set)
         return engine, server.server_port
+
+    def test_reading_takes_as_long_as_the_chosen_provider_costs(self):
+        engine, port = self.engine(budget_month=100, hours_per_day=24)
+        engine.prices = {"m/x": MODEL}
+        lines = []
+        engine.log = lines.append
+        offers = [{"name": n, "slug": n.lower(), "tier": None, "down": False, "longest": 50000, "holds": False, "tools": True,
+                   "pricing": {"prompt": str(p), "completion": "0.000002"}} for n, p in (("Dear", 1e-6), ("Cheap", 1e-7))]
+        waits = []
+        for engine.providers in (lambda *a, **k: [], lambda *a, **k: offers):   # at first only the price of the list is known
+            engine.lanes.clear()
+            post(port, "/v1/chat/completions", {"model": "m/x", "messages": [{"role": "user", "content": "word " * 200}]})
+            waits.append(engine.token_seconds(engine.cfg, 200, "Cheap" if engine.providers() else "")[0])
+        self.assertAlmostEqual(waits[0] / waits[1], 10)
+        times = [int(line.split("reading for ")[1].split()[0]) for line in lines if "reading for" in line]
+        self.assertGreater(times[0], 5 * max(times[1], 1) if times[1] else 1)
 
     def test_answer_is_paced_by_real_tokens(self):
         _, port = self.engine(read_tps=100, write_tps=100)
@@ -245,6 +266,25 @@ class Proxy(Base):
         self.assertAlmostEqual(usage.ratio("m"), 1.2)
         usage.add(0, 0, 0, {"budget_month": 10, "hours_per_day": 24}, 0)
         self.assertAlmostEqual(ax.Usage(self.dir / "usage.json").ratio("m"), 1.2)
+
+    def test_tokens_add_up_over_models_and_months(self):
+        path, cfg = self.dir / "usage.json", {"budget_month": 10, "hours_per_day": 8}
+        old = {"budget": 10.0, "hours": 8.0, "month": "2020-01", "spent": 3.0, "worked": 5.0, "day": "2020-01-01", "today": 5.0, "total": 5.0}
+        ax.write_json(path, {"month": "2020-01", "profiles": {ax.profile_key(cfg): old}})   # saved before the tokens were counted
+        kinds = lambda usage: [usage.get()["profiles"][0][k] for k in ("spent", "input", "cached", "output")]
+        usage = ax.Usage(path)
+        self.assertEqual(kinds(usage), [0, 0, 0, 0])
+        usage.add(1, 1000, 20, {**cfg, "model": "a"}, 1, 900)
+        usage.add(1, 500, 30, {**cfg, "model": "b"}, 1)
+        usage.add(1, 10, 1, {**cfg, "model": "b"}, 1, 99)   # never less than nothing
+        self.assertEqual(kinds(usage), [3, 600, 910, 51])
+        data = ax.read_json(path)
+        data["month"] = data["profiles"][ax.profile_key(cfg)]["month"] = "2020-01"
+        ax.write_json(path, data)
+        self.assertEqual(kinds(ax.Usage(path)), [0, 600, 910, 51])   # a new month clears the money only
+        self.assertIn("1.56k", cli.usage_lines(ax.Usage(path).get()["profiles"][0])[-1])
+        self.assertIn("Restart it", cli.usage_lines(old)[-1])   # an older program is still open
+        self.assertEqual([cli.tokens(x) for x in (0, 950, 96_900, 999_499_999, 1_240_000_000, 12_300_000_000)], ["0", "950", "96.9k", "999M", "1.24B", "12.3B"])
 
     def test_attachments_are_noticed(self):
         self.assertFalse(ax.has_media([{"role": "user", "content": "hi"}, {"role": "tool", "content": [{"type": "text", "text": "x"}]}]))
@@ -506,11 +546,213 @@ class Program(Base):
         chat.new_chat(other, "m/x")
         with contextlib.redirect_stdout(io.StringIO()) as out:
             chat.send("hi")
+            chat.command("/tokens")
         self.assertIn("of $50000", out.getvalue())
+        self.assertRegex(out.getvalue(), r"Tokens used +150\b")   # below the bars
+        self.assertRegex(out.getvalue(), r"\$50000 a month, 8 h a day +10 +0 +140 +150\b")
         self.assertEqual([(p["budget"], p["hours"]) for p in self.call("state")[1]["profiles"]], [(50000, 8)])
         self.assertEqual(self.call("state")[1]["budget"], 100000)   # the proxy for other apps keeps its own
         chat.set_model("m/x")
         self.assertEqual(self.call("state")[1]["budget"], 50000)
+
+    # ── the experimental settings ──
+
+    def offers(self, *rows):
+        """The providers of the model: name, dollars per million tokens of the prompt, the answer and the repeated prompt."""
+        self.app.engine.providers = lambda model, wait=0: [
+            {"name": name, "slug": name.lower(), "tier": None, "down": False, "longest": 50000, "holds": True, "pricing": {
+                "prompt": str(new / 1e6), "completion": str(answer / 1e6), "input_cache_read": str(again / 1e6)}} for name, new, answer, again in rows]
+
+    def long_task(self, chat, answers):
+        """The agent reads large files, a new one in every step."""
+        for n in range(len(answers)):
+            (self.dir / "work" / f"{n}.txt").write_text(f"file{n} " * 3000)
+        script[:] = [(text, [("read_file", {"path": f"{n}.txt"})] * 2, *more) for n, (text, *more) in enumerate(answers)] + [("All done", [])]
+        seen.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(chat.send("read them all"))
+        return out.getvalue()
+
+    def test_experiments_are_off_until_chosen(self):
+        self.offers(("Cheap", 0.02, 0.1, 0.018), ("Cached", 0.035, 0.22, 0.001))
+        chat = self.terminal()
+        self.long_task(chat, [("one",)] * 6)
+        for body in seen:
+            self.assertEqual(set(body), {"model", "stream", "messages", "tools", "usage", "provider", "path", "beta"})
+            self.assertEqual(body["provider"]["order"], ["cheap", "cached"])
+            self.assertEqual(body["messages"][0]["content"], ax.agent_prompt(str(self.dir / "work"), False))
+        self.assertNotIn("notes", json.dumps(seen[-1]["messages"]))
+        self.assertEqual(len(seen[-1]["messages"]), 20)
+        self.assertNotIn("pace", chat.chat)
+        self.assertFalse(self.app.engine.held.chats)
+
+    def test_caching_chooses_the_provider_for_the_next_steps(self):
+        self.offers(("Cheap", 0.02, 0.1, 0.018), ("Cached", 0.035, 0.22, 0.001))
+        chat = self.terminal()
+        chat.command("/caching on")
+        self.long_task(chat, [("one",)] * 6)
+        orders = [body["provider"]["order"][0] for body in seen]
+        self.assertEqual((orders[0], orders[-1]), ("cheap", "cached"))   # a cache is worth it only for a long conversation
+        self.assertEqual({body["session_id"] for body in seen}, {chat.chat["id"]})
+        self.assertNotIn("agent_cache", seen[-1])
+        seen.clear()
+        script.clear()
+        self.assertEqual(self.chat(100000), 200)   # an ordinary chat with the same budget
+        self.assertEqual((seen[0]["provider"]["order"][0], "session_id" in seen[0]), ("cheap", False))
+
+    def test_shown_speeds_are_of_the_last_step(self):
+        chat = self.terminal()
+        chat.command("/caching on")
+        self.offers(("P", 1, 2, 0.1))
+        settle = self.app.engine.settle
+        self.app.engine.settle = lambda *a: time.sleep(0.3) or settle(*a)   # the end of the answer must wait for it
+        (self.dir / "work" / "0.txt").write_text("word " * 3000)
+        size = [{"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": n}} for n in (0, 500, 900)]
+        script[:] = [("", [("read_file", {"path": "0.txt"})], size[0]), ("", [("read_file", {"path": "0.txt"})], size[1]), ("All done", [], size[2])]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(chat.send("read"))
+        self.assertEqual(self.app.saved["chat"][chat.chat["id"]]["pace"]["share"], 0.9)
+
+    def test_caching_keeps_the_budget_by_the_real_cost(self):
+        self.offers(("P", 1, 2, 0.1))
+        engine, chat = self.app.engine, "c"
+        cfg = lambda: {**self.app.chat_config("m/x", {"budget": 1000, "hours": 24}), "cache": {"chat": chat, "ahead": 4}}
+        rate = ax.month_seconds(24) / 1000
+        body = {"messages": [{"role": "user", "content": "word " * 40000}]}
+        size = ax.est_prompt(body)
+
+        def ask(body, cached, usage=True):
+            """The forecast of the reading and what the request has taken of the budget, in seconds."""
+            c, up = cfg(), ax.Upstream(body, "k")
+            engine.plan(c, body, ax.est_prompt(body), ax.est_prompt(body), set())
+            forecast, tokens = engine.reading(c, "P", ax.est_prompt(body)), ax.est_prompt(body)
+            up.provider, up.accepted, up.finished = "P", True, time.monotonic()
+            up.raw_est = tokens
+            if usage:
+                up.usage = {"prompt_tokens": tokens, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": cached},
+                            "cost": ((tokens - cached) + 0.1 * cached + 200) / 1e6}
+            now = time.monotonic()
+            return forecast, engine.settle(c, up, tokens, now, now) - now
+        full = size / 1e6 * rate
+        forecast, taken = ask(body, 0)
+        self.assertAlmostEqual(forecast, full, delta=0.02 * full)
+        self.assertAlmostEqual(taken, full + 2e-4 * rate, delta=0.02 * full)
+        longer = {"messages": body["messages"] + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "go on"}]}
+        forecast, taken = ask(longer, size)
+        self.assertAlmostEqual(forecast, 0.1 * full, delta=0.02 * full)   # it was read a moment ago
+        self.assertAlmostEqual(taken, 0.1 * full + 2e-4 * rate, delta=0.02 * full)
+        self.assertGreater(ask(longer, 0)[1], full)            # the cache has failed: the budget still counts the real cost
+        ask(longer, 0)
+        self.assertGreater(ask(longer, 0)[0], 0.9 * full)      # and is no longer expected
+        self.assertGreater(ask(longer, 0, usage=False)[1], 0.99 * full)   # a cancelled answer costs the full price
+        spent, worked = engine.usage.of(cfg())
+        self.assertAlmostEqual(worked, spent * rate, delta=0.02 * worked)
+        # What the agent has counted ahead isn't counted again when an ordinary chat makes up for it
+        c = {**cfg(), "cache": None}
+        up = ax.Upstream(body, "k")
+        up.provider, up.accepted, up.raw_est, up.usage = "P", True, 0, {"prompt_tokens": 1, "completion_tokens": 0, "cost": 0}
+        now = time.monotonic()
+        engine.settle(c, up, 1, now - 10, engine.counted[ax.profile_key(c)])
+        self.assertLess(engine.usage.of(c)[1] - worked, 1)
+
+    def test_smart_summarizing(self):
+        chat = self.terminal()
+        notes = "<agent_notes>\nGoal: read them all\nDone: 0-3\nNext: read the others\n</agent_notes>\nGoing on"
+        chat.command("/smart on")
+        out = self.long_task(chat, [("one",), ("two",), ("three",), (notes,), ("five",)])
+        self.assertIn("The agent has written notes in place of 2 earlier steps.", out)
+        self.assertNotIn("agent_notes", out)
+        asked = [i for i, body in enumerate(seen) if body["messages"][-1]["content"] == ax.NOTES_ASK]
+        self.assertEqual(asked[0], 3)
+        after = seen[4]["messages"]
+        self.assertEqual([m["role"] for m in after], ["system", "user", "assistant", "tool", "tool", "assistant", "tool", "tool"])
+        self.assertTrue(all(words in after[1]["content"] for words in ("read them all", ax.NOTES_HEAD, "Next: read the others")))
+        self.assertTrue("file1" not in json.dumps(after) and "file2" in after[3]["content"] and "file3" in after[6]["content"])
+        self.assertNotIn(ax.NOTES_LINE, json.dumps(after[1:]))
+        whole = ax.model_messages(chat.chat["messages"], "m/x")   # with the setting off the conversation is whole again
+        self.assertEqual(len(whole), 1 + 3 * 5 + 1)
+        self.assertNotIn("Next: read the others", json.dumps(whole))
+
+    def test_bad_notes_change_nothing(self):
+        chat = self.terminal()
+        chat.command("/smart on")
+        self.long_task(chat, [("one",), ("two",), ("three",), ("no notes here",), ("five",)])
+        self.assertIn(ax.NOTES_LINE, json.dumps(seen[-1]["messages"][1:]))
+        self.assertIn("file0", json.dumps(seen[-1]["messages"]))
+        self.assertFalse([m for m in chat.chat["messages"] if m["role"] == "compact"])
+
+    def test_notes_alone_do_not_end_the_task(self):
+        chat = self.terminal()
+        chat.command("/smart on")
+        for n in range(4):
+            (self.dir / "work" / f"{n}.txt").write_text(f"file{n} " * 3000)
+        read = [("", [("read_file", {"path": f"{n}.txt"})] * 2) for n in range(4)]
+        script[:] = [*read[:3], ("<agent_notes>Goal: read four files. Next: read the fourth</agent_notes>", []), read[3], ("All done", [])]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(chat.send("read"))
+        self.assertIn("All done", out.getvalue())
+        self.assertEqual((script, len([m for m in chat.chat["messages"] if m.get("own")])), ([], 1))
+
+    def test_notes_are_taken_out_of_any_pieces(self):
+        def through(text, size, asked, called=False):
+            out = ax.NotesOut(asked)
+            return "".join(out.feed(text[i:i + size]) for i in range(0, len(text), size)) + out.finish(called), out.text
+        notes, about = "<agent_notes>\na < b\n</agent_notes>", "The tag `<agent_notes>` begins them and `</agent_notes>` ends them"
+        for size in (1, 5, 100):
+            self.assertEqual(through(f"Hi <b> {notes}\nGo on, {about} <agent", size, True), (f"Hi <b> \nGo on, {about} <agent", "\na < b\n"))
+            self.assertEqual(through(f"\n{notes}\nGo on", size, False), ("\n\nGo on", "\na < b\n"))
+            self.assertEqual(through(about, size, False), (about, ""))   # an answer about the tags stays whole
+            self.assertEqual(through("<agent_notes>the reply", size, False), ("the reply", ""))
+            self.assertEqual(through("<agent_notes>half", size, True), ("", "half"))
+
+    def test_unfinished_notes_do_not_end_the_task(self):
+        chat = self.terminal()
+        chat.command("/smart on")
+        for n in range(4):
+            (self.dir / "work" / f"{n}.txt").write_text(f"file{n} " * 3000)
+        read = [("", [("read_file", {"path": f"{n}.txt"})] * 2) for n in range(4)]
+        script[:] = [*read[:3], ("<agent_notes>Goal: read four files. Next: read the", []), read[3], ("All done", [])]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(chat.send("read"))
+        self.assertIn("All done", out.getvalue())
+        self.assertNotIn("Goal: read four", out.getvalue())
+
+    def test_compacting_takes_the_notes_along(self):
+        chat = self.terminal()
+        chat.command("/smart on")
+        self.long_task(chat, [("one",), ("two",), ("three",), ("<agent_notes>\nGoal: read them all\nDone: 0-3\nNext: others\n</agent_notes>",), ("five",)])
+        seen.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            chat.command("/compact")
+        text = seen[-1]["messages"][-1]["content"]
+        self.assertTrue("Done: 0-3" in text and "file0" not in text)
+        chat.chat["mode"] = "chat"   # an ordinary chat knows nothing about the notes
+        run = ax.Run(self.app, chat.chat, compact=True)
+        run.prepare()
+        self.assertFalse(run.notes)
+
+    def test_speeds_are_those_of_the_cheapest_provider(self):
+        def offer(name, prompt, answer, **more):
+            return {"provider_name": name, "tag": name.lower(), "status": 0, "supported_parameters": ["tools"],
+                    "pricing": {"prompt": str(prompt), "completion": str(answer)}, **more}
+        listed = {"provider_name": "Listed", "tag": "listed", "status": 0, "pricing": MODEL["pricing"], "supported_parameters": ["tools"]}
+        p, a = (float(MODEL["pricing"][k]) for k in ("prompt", "completion"))
+        found = [listed, offer("Down", p / 9, a / 9, status=-2), offer("Batch", p / 9, a / 9, service_tier="priority"),
+                 offer("Plain", p / 4, a / 4, supported_parameters=[]), offer("Cheap", p / 2, a / 2)]
+        engine, text = self.app.engine, {"input_modalities": ["text"], "output_modalities": ["text"]}
+        data = gzip.compress(json.dumps({"data": {"endpoints": found}}).encode())
+        answer = lambda *a, **k: contextlib.nullcontext(types.SimpleNamespace(read=lambda: data, headers={"Content-Encoding": "gzip"}))
+        engine.offers.clear()
+        with mock.patch.object(ax.urllib.request, "urlopen", answer):
+            prices = self.app.do_offers({"ids": [MODEL["id"], "no/such", 5]})["prices"]
+            self.assertEqual(prices, {MODEL["id"]: [p / 4, a / 4, p / 2, a / 2]})   # an agent needs tools
+            (_, read, write), = cli.pick_models([{**MODEL, "architecture": text}], 10, 24, agent=True, best=prices)
+            self.assertEqual((read, write), ax.budget_speeds(MODEL, 10, 24, [p / 2, a / 2]))
+            self.assertEqual(engine.pay(MODEL["id"], 10), (p, a))   # an unknown provider still counts at the price of the list
+        engine.offers.clear()
+        with mock.patch.object(ax.urllib.request, "urlopen", side_effect=OSError("offline")):
+            self.assertEqual(self.app.do_offers({"ids": [MODEL["id"]]})["prices"], {})
+        engine.offers.clear()
 
     def test_agent_shows_errors(self):
         chat = self.terminal()
