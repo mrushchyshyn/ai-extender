@@ -659,6 +659,52 @@ class Program(Base):
         engine.settle(c, up, 1, now - 10, engine.counted[ax.profile_key(c)])
         self.assertLess(engine.usage.of(c)[1] - worked, 1)
 
+    def test_caching_for_other_apps(self):
+        mark = {"cache_control": {"type": "ephemeral"}}
+        tools = [{"name": "read"}]
+        text = lambda words, **more: [{"type": "text", "text": words, **more}]
+        first = {"system": text("You help", **mark), "tools": tools, "messages": [{"role": "user", "content": text("word " * 9000, **mark)}]}
+        # The mark moves to the last message, and the others may become plain text
+        second = {**first, "messages": [{"role": "user", "content": "word " * 9000}, {"role": "assistant", "content": text("ok")},
+                                        {"role": "user", "content": text("go on", **mark)}]}
+        call = {"type": "function_call", "call_id": "1", "name": "read", "arguments": "{}"}
+        codex = {"instructions": "You help", "tools": tools, "input": [{"role": "user", "content": "word " * 9000}]}
+        for a, b in ((first, second), (codex, {**codex, "input": [*codex["input"], call, {"type": "function_call_output", "call_id": "1", "output": "x"}]})):
+            self.assertEqual(ax.Held.name(a), ax.Held.name(b))
+            self.assertEqual(ax.Held.parts(a), ax.Held.parts(b)[:len(ax.Held.parts(a))])
+            self.assertAlmostEqual(ax.Held.parts(b)[-1][1], ax.est_prompt(b), delta=30)
+        self.assertNotEqual(ax.Held.name(first), ax.Held.name({**first, "messages": [{"role": "user", "content": "Hi"}]}))
+        self.assertEqual(ax.Held.name({"input": "Hi"}), ax.Held.name({"input": "Hi"}))
+
+        self.offers(("P", 1, 2, 0.1))
+        engine = self.app.engine
+        handler = types.SimpleNamespace(engine=engine)
+        config = lambda body: ax.Handler.config_for(handler, body)
+        engine.cfg = ax.clean_config({"model": "m/x", "budget_month": 1000})
+        self.assertNotIn("cache", config(first))   # off until chosen
+        engine.cfg["proxy_cache"] = True
+        self.assertEqual((config(first)["cache"]["ahead"], config({"messages": []})["cache"]["ahead"]), (4, 0))
+        self.assertNotIn("cache", ax.AppHandler.config_for(handler, dict(first)))   # nothing changes for ordinary chats
+
+        def plan(body, model="m/x", **known):
+            cfg = {**config(body), "model": model, "offers": engine.providers("m/x")}
+            return engine.plan(cfg, body, 100, 100, set()) and {k: body.get(k) for k in ("session_id", "cache_control")}
+        self.assertEqual(plan({**codex}), {"session_id": ax.Held.name(codex), "cache_control": None})
+        self.assertEqual(plan({**codex, "prompt_cache_key": "own"})["session_id"], None)
+        self.assertEqual(plan({**codex, "session_id": "own"})["session_id"], "own")
+        self.assertEqual(plan({**codex}, "anthropic/x")["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(plan({**first}, "anthropic/x")["cache_control"], None)   # it has marks of its own, and there may be only four
+        self.assertEqual(plan({"input": "Hi"}, "anthropic/x")["cache_control"], None)   # there may be no next request
+
+        # Codex's format names the provider only at the end, and the app doesn't see what we have asked for
+        up = ax.Upstream({}, "k", ax.Responses, {"X-OpenRouter-Metadata": "enabled"})
+        about = {"endpoints": {"available": [{"provider": "A", "selected": False}, {"provider": "B", "selected": True}]}}
+        usage = {"input_tokens": 5, "output_tokens": 1, "is_byok": True}
+        up._got({"type": "response.completed", "response": {"usage": usage, "openrouter_metadata": about}})
+        self.assertEqual((up.provider, up.usage["is_byok"], up.events.get()["response"]), ("B", True, {"usage": usage}))
+        up._got({"output": [], "openrouter_metadata": {**about, "attempts": [{"provider": "B", "status": 429}, {"provider": "A", "status": 200}]}})
+        self.assertEqual((up.provider, up.events.get()), ("A", {"output": []}))
+
     def test_smart_summarizing(self):
         chat = self.terminal()
         notes = "<agent_notes>\nGoal: read them all\nDone: 0-3\nNext: read the others\n</agent_notes>\nGoing on"

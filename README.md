@@ -60,7 +60,8 @@ Every step rereads the whole conversation, so long tasks are slow on a small bud
 ### Experimental settings
 
 Two settings of the agent can make long tasks much faster. Both are off at first: turn them on in the chat's settings, or with
-`/caching on` and `/smart on` in the terminal. They change nothing for ordinary chats and other apps.
+`/caching on` and `/smart on` in the terminal. They change nothing for ordinary chats and other apps. Caching for
+other apps has [its own setting](#faster-steps-in-long-tasks).
 
 - **Enable caching.** Providers charge less for the part of a prompt they have just read. The reading speed then follows this real price,
   and the request goes to the provider where the next steps together should cost the least, so the answer itself may come more slowly.
@@ -114,6 +115,13 @@ Each app gets a settings file of its own, so its usual settings and sign-in stay
 Choose a model that can use tools. These apps send 10,000 to 22,000 tokens with the very first message and
 repeat them at every step, so on a small budget each step takes a while.
 Claude Code is made for Claude models; other models may work worse in it.
+
+### Faster steps in long tasks
+
+An experimental setting, off at first: **Enable caching for other apps** in the program's settings, `/proxy caching on` in the terminal,
+or `python ai-extender-cli.py --proxy --proxy-caching on`. It works as [the agent's caching](#experimental-settings): the reading speed follows
+the lower price that providers charge for the part of a prompt they have just read. The app needs no changes, and nothing is added to what the model reads.
+Without this setting a cache still saves money, but the steps don't get faster.
 
 ## Connect another app
 

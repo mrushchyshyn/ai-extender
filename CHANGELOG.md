@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.2
+
+- Experimental, off by default: caching for other apps. Claude Code, Codex and OpenCode reread their conversations faster, because providers charge less for what they have just read. Turn it on in the settings, with `/proxy caching on` in the terminal, or with `--proxy-caching on`
+
 ## 1.3.1
 
 - The settings no longer show made-up speeds before a model is chosen. In a new installation they are unlimited until there is a budget

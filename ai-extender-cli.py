@@ -55,11 +55,16 @@ HELP = """\
 /thinking            show or hide the model's reasoning
 /instructions        show everything the agent is told
 /proxy               turn the proxy for other apps on or off
+/proxy caching       experimental: turn on or off the same caching for the other apps
 /key                 replace the OpenRouter key
 /setup               go through all the settings again
 /quit                exit
 
 Ctrl+C stops the agent. End a line with \\ to continue the message on the next one."""
+
+
+ABOUT_CACHING = "Providers charge less for what they have just read, so {} faster.\nIt may choose another provider, with a slower answer."
+EXPERIMENTAL = "\nThis feature is experimental: it may work differently from model to model."
 
 
 class Failure(Exception):
@@ -938,6 +943,14 @@ class Cli:
         print(f"Proxy for other apps: http://127.0.0.1:{self.state['port']}/v1" + dim(" (any text works as the key)")
               if on else "The proxy is off.")
 
+    def proxy_caching(self, on):
+        self.config(proxy_cache=on)
+        if self.state.get("proxy_cache") != on:
+            raise Failure("The program that is open is an older version. Close it and try again.")
+        print(f"Caching for other apps is {'on' if on else 'off'}.")
+        if on:
+            print(dim(ABOUT_CACHING.format("other apps reread their conversations") + EXPERIMENTAL))
+
     def command(self, line):
         """Runs a /command. Returns False to exit."""
         name, _, rest = line[1:].partition(" ")
@@ -975,10 +988,9 @@ class Cli:
             title = {"cache": "Caching", "notes": "Smart summarizing"}[key]
             print(f"{title} is {'on' if on else 'off'}.")
             if on:
-                print(dim({"cache": "Providers charge less for what they have just read, so the agent rereads the conversation faster.\n"
-                                    "It may choose another provider, with a slower answer.",
+                print(dim({"cache": ABOUT_CACHING.format("the agent rereads the conversation"),
                            "notes": "In long tasks the agent writes short notes and reads them instead of its older steps."}[key]
-                          + "\nThis feature is experimental: it may work differently from model to model."))
+                          + EXPERIMENTAL))
         elif name == "effort":
             levels = ((self.model().get("reasoning") or {}).get("supported_efforts")) or []
             if not levels:
@@ -1043,7 +1055,13 @@ class Cli:
         elif name == "tokens":
             self.show_tokens()
         elif name == "proxy":
-            self.proxy(not self.state["running"])
+            word, _, on = rest.lower().partition(" ")
+            if word == "caching":
+                if on.strip() not in ("", "on", "off"):
+                    raise Failure("Write /proxy caching on or /proxy caching off.")
+                self.proxy_caching({"on": True, "off": False}.get(on.strip(), not self.program.call("state").get("proxy_cache")))
+            else:
+                self.proxy(not self.state["running"])
         elif name == "thinking":
             self.thinking = not self.thinking
             print("The model's reasoning will be shown." if self.thinking else "The model's reasoning is hidden.")
@@ -1143,6 +1161,7 @@ def main():
     parser.add_argument("folder", nargs="?", help="folder where the agent works; the current one if omitted")
     parser.add_argument("-p", "--prompt", metavar="TEXT", help="do one task, print the answer and exit")
     parser.add_argument("--proxy", action="store_true", help="only the proxy for other apps, without the agent")
+    parser.add_argument("--proxy-caching", choices=("on", "off"), help="experimental: other apps reread their conversations faster")
     parser.add_argument("--no-proxy", action="store_true", help="only the agent, without the proxy for other apps")
     parser.add_argument("--agent", action="store_true", help="start the agent even if you chose only the proxy during the setup")
     parser.add_argument("--yes", action="store_true", help="with -p: change files, run commands and delete without asking")
@@ -1194,6 +1213,9 @@ def main():
             cli.open_folder(args.folder)
         if args.port:
             cli.config(port=args.port)
+        if args.proxy_caching:
+            with contextlib.redirect_stdout(sys.stderr):   # the output of -p is only the answer
+                cli.proxy_caching(args.proxy_caching == "on")
         if args.budget or args.hours:
             cli.set_profile(cli.number(args.budget or str(cli.state["budget"]), 0, 1e6),
                             cli.number(args.hours or str(cli.state["hours"]), 0.1, 24))

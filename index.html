@@ -168,6 +168,9 @@ dialog h2 { font-size: 22px; line-height: 1.2; margin: 0; }
 #setupBox label:not(.check) { display: grid; gap: 5px; font-size: 14px; color: var(--muted); }
 #setupBox input:not([type=checkbox]) { font: inherit; font-size: 16px; color: var(--ink); background: var(--soft); border: 1px solid var(--line); border-radius: 10px; height: 44px; padding: 0 12px; width: 100%; }
 #setupBox .check { display: flex; gap: 10px; align-items: center; }
+#setupBox .check input { flex: none; }
+#setupBox .muted { margin: 0; font-size: 14px; color: var(--muted); }
+#setupBox .muted:empty { display: none; }
 #setupBox pre { max-height: 180px; overflow: auto; background: var(--soft); border-radius: 10px; padding: 12px; font-size: 13px; white-space: pre-wrap; margin: 8px 0 0; }
 #setupBox summary { cursor: pointer; } #setupBox p { margin: 0; }
 /* ── chat ── */
@@ -580,6 +583,8 @@ code, pre { font-family: Consolas, ui-monospace, monospace; }
     <label class="check"><input id="s_auto_speed" type="checkbox"> Calculate both speeds from the budget and keep them up to date when the price changes</label>
     <p class="muted" id="most"></p>
     <label class="check"><input id="s_parallel_read" type="checkbox"> Send the prompt to the model at once, without waiting for reading to finish</label>
+    <label class="check"><input id="s_proxy_cache" type="checkbox"> Enable caching for other apps (experimental)</label>
+    <p class="muted">Providers charge less for what they have just read, so Claude Code, Codex and others reread their conversations faster. It may choose another provider, with a slower answer.</p>
     <details><summary>Log</summary><pre id="log"></pre></details>
     <p class="bad" id="setupBad" role="alert" hidden></p>
     <div class="btns">
@@ -2634,6 +2639,7 @@ $("setup").onclick = () => {
   $("s_port").disabled = appState.running;
   $("s_parallel_read").checked = appState.parallel;
   $("s_auto_speed").checked = appState.auto;
+  $("s_proxy_cache").checked = appState.proxy_cache;
   $("s_api_key").value = "";
   $("s_api_key").placeholder = appState.has_key ? "Saved. Paste a new key to replace it" : "sk-or-…";
   $("setupBad").hidden = true;
@@ -2645,7 +2651,7 @@ $("setupNo").onclick = () => $("setupBox").close();
 const setupFail = err => { $("setupBad").textContent = err.message; $("setupBad").hidden = false; };
 $("setupForm").onsubmit = async e => {
   e.preventDefault();
-  const changes = { parallel_read: $("s_parallel_read").checked, auto_speed: $("s_auto_speed").checked }, key = $("s_api_key").value.trim();
+  const changes = { parallel_read: $("s_parallel_read").checked, auto_speed: $("s_auto_speed").checked, proxy_cache: $("s_proxy_cache").checked }, key = $("s_api_key").value.trim();
   for (const k in FIELDS) changes[k] = Number($("s_" + k).value);
   if (key) changes.api_key = key;
   try { await config(changes); $("setupBox").close(); } catch (err) { setupFail(err); }

@@ -63,7 +63,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 FROZEN = getattr(sys, "frozen", False)   # the compiled program: its data is kept next to the .exe
 HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG_FILE = HERE / "ai_extender_config.json"
@@ -96,6 +96,7 @@ DEFAULTS = {
     "budget_month": 0.0,         # 0 = no limit
     "parallel_read": True,
     "auto_speed": True,          # calculate both speeds from the budget and the model's current price
+    "proxy_cache": False,        # experimental: other apps reread their conversations at the price of the provider's cache
     "port": 8787,
 }
 
@@ -131,7 +132,7 @@ def clean_config(raw):
         if not low <= value <= high:  # catches NaN too
             raise ValueError(f"{title}: must be from {low:g} to {high:g}.")
         cfg[name] = int(value) if isinstance(DEFAULTS[name], int) else value
-    for name in ("parallel_read", "auto_speed"):
+    for name in ("parallel_read", "auto_speed", "proxy_cache"):
         cfg[name] = raw.get(name, DEFAULTS[name])
         if not isinstance(cfg[name], bool):
             raise ValueError(f"{name} must be true or false.")
@@ -237,6 +238,13 @@ def est_prompt(body):
             + (est_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0))
 
 
+def unmarked(x):
+    """The same without the marks that tell the provider what to hold in its cache."""
+    if isinstance(x, list):
+        return [unmarked(v) for v in x]
+    return {k: unmarked(v) for k, v in x.items() if k not in ("cache_control", "prompt_cache_breakpoint")} if isinstance(x, dict) else x
+
+
 def has_media(x):
     if isinstance(x, list):
         return any(map(has_media, x))
@@ -325,7 +333,7 @@ class Events(Chat):
     @staticmethod
     def count(u, tokens_in, details):
         """The token counts under the names of the chat format."""
-        return {"prompt_tokens": tokens_in, "completion_tokens": u.get("output_tokens") or 0, "cost": u.get("cost"),
+        return {"prompt_tokens": tokens_in, "completion_tokens": u.get("output_tokens") or 0, "cost": u.get("cost"), "is_byok": u.get("is_byok"),
                 "completion_tokens_details": details or {}}
 
 
@@ -533,7 +541,7 @@ class Upstream(threading.Thread):
         self.usage = None       # known when the model has finished
         self.early = None       # a part of it known from the start
         self.thinks = False     # the model shows its reasoning
-        self.provider = ""      # who runs the model; the Responses format doesn't tell
+        self.provider = ""      # who runs the model; the Responses format tells it only at the end and only when asked
         self.answer_est = 0.0   # estimate of the tokens generated so far
         self.accepted = False   # the model has started, so the request is billable
         self.finished = 0.0     # when the model has finished
@@ -585,6 +593,12 @@ class Upstream(threading.Thread):
         else:
             self.usage = usage if usage is not self.early else self.usage
         provider = obj.get("provider") or (obj.get("message") or {}).get("provider")
+        if "X-OpenRouter-Metadata" in self.headers:   # we have asked for it, not the app
+            for holder in (obj, obj.get("response")):
+                about = holder.pop("openrouter_metadata", None) if isinstance(holder, dict) else None
+                if about:
+                    provider = next((a["provider"] for a in about.get("attempts") or [] if a.get("status") == 200), None) or next(
+                        (o["provider"] for o in (about.get("endpoints") or {}).get("available") or [] if o.get("selected")), provider)
         self.provider = provider if isinstance(provider, str) else self.provider
         self.answer_est += est_tokens(self.form.text(obj))
         self.thinks = self.thinks or self.form.thinks(obj)
@@ -608,22 +622,44 @@ class Lane:
 
 
 class Held:
-    """What the providers have read of the agent's conversations and probably still hold: they charge less for it.
+    """What the providers have read of the conversations and probably still hold: they charge less for it.
     This is a forecast, to choose the provider and to begin the answer in time. The budget is kept by the real cost."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.chats = collections.OrderedDict()   # (chat, model) -> {provider: (when, its parts)}
-        self.shares = {}   # (model, provider) -> (when, how much of a repeated prompt it has really held)
+        self.chats = collections.OrderedDict()   # (conversation, model) -> {provider: (when, its parts)}
+        self.shares = {}   # (model, provider, whether it was asked to hold the prompt) -> (when, how much of a repeated prompt it has really held)
 
     @staticmethod
-    def parts(body):
+    def pieces(body):
+        """The conversation in the order the model reads it, in any of the three formats."""
+        every = (body.get("system"), body.get("instructions"), body.get("messages") or body.get("input"))
+        return [piece for x in every if x for piece in (x if isinstance(x, list) else [x])]
+
+    @staticmethod
+    def digest(piece):
+        """The same for the same words. Claude Code marks its last message for the cache, and that changes how it is written."""
+        piece = unmarked(piece)
+        if isinstance(piece, dict) and isinstance(piece.get("content"), str):
+            piece = {**piece, "content": [{"type": "text", "text": piece["content"]}]}
+        return hashlib.sha256(json.dumps(piece, sort_keys=True).encode())
+
+    @classmethod
+    def parts(cls, body):
         """The prompt piece by piece: what each one is, and how many tokens there are up to its end."""
         total, out = 0.0, []
-        for part in ({"content": json.dumps(body.get("tools") or [])}, *body["messages"]):
+        for part in ({"content": json.dumps(unmarked(body.get("tools")) or [])}, *cls.pieces(body)):
             total += est_prompt({"messages": [part]})
-            out.append((hashlib.sha256(json.dumps(part, sort_keys=True).encode()).digest(), total))
+            out.append((cls.digest(part).digest(), total))
         return out
+
+    @classmethod
+    def name(cls, body):
+        """Other apps don't tell which conversation a request belongs to, but it always begins in the same way:
+        with everything before the first answer."""
+        start = itertools.takewhile(lambda p: not isinstance(p, dict) or p.get("type") == "text"
+                                    or p.get("role") in ("system", "developer", "user"), cls.pieces(body))
+        return hashlib.sha256("".join(cls.digest(p).hexdigest() for p in start).encode()).hexdigest()[:32]
 
     def repeated(self, chat, model, provider, parts, life):
         """The estimated tokens at the start of the prompt that this provider has read lately."""
@@ -636,17 +672,17 @@ class Held:
 
     def share(self, model, offer, asked):
         """How much of a repeated prompt to expect from its cache. What was seen over an hour ago may have changed."""
-        when, share = self.shares.get((model, offer["name"]), (-math.inf, 0))
+        when, share = self.shares.get((model, offer["name"], bool(asked)), (-math.inf, 0))
         return share if time.monotonic() - when < 3600 else 0.8 if offer.get("holds") or asked else 0.0
 
     def learn(self, chat, model, offer, asked, parts, when, expected, cached):
         """expected: how many real tokens were repeated; cached: how many of them were charged less."""
         with self.lock:
             if expected >= 2000:   # short prompts aren't held at all
-                self.shares[model, offer["name"]] = time.monotonic(), (self.share(model, offer, asked) + min(1.0, cached / expected)) / 2
+                self.shares[model, offer["name"], bool(asked)] = time.monotonic(), (self.share(model, offer, asked) + min(1.0, cached / expected)) / 2
             self.chats.setdefault((chat, model), {})[offer["name"]] = when, parts
             self.chats.move_to_end((chat, model))
-            while len(self.chats) > 30:
+            while len(self.chats) > 100:
                 self.chats.popitem(last=False)
 
 
@@ -656,7 +692,7 @@ class Engine:
         self.prices = {}              # model id -> model object
         self.offers = {}              # model id -> what its providers offer: the list, when to load it again and the thread that loads it
         self.offers_lock = threading.Lock()
-        self.held = Held()            # used only for the agent, when caching is on
+        self.held = Held()            # used only when caching is on, by the agent or by the proxy
         self.counted = {}             # profile key -> the moment up to which its hours are counted, if caching has counted some ahead
         self.paces = {}               # chat -> the real speeds of its last request, also only with caching
         self.last_price = {}          # model id -> what a token of its last prompt cost, for models without a price of their own
@@ -789,7 +825,7 @@ class Engine:
         return tuple(p * rate if p and rate and cfg["auto_speed"] else max(1 / tps if tps else 0, (p or listed) * rate)
                      for tps, p, listed in zip((cfg["read_tps"], cfg["write_tps"]), real, self.pay(cfg["model"], tokens_in)))
 
-    # ── caching, an experimental setting of the agent ──
+    # ── caching, an experimental setting of the agent and one of the proxy ──
     # Providers charge less for the start of a prompt they have just read. With caching on, the reading speed follows
     # this real price, and the request goes where the next few steps together will cost the least. Both speeds still
     # come from the budget, and a forecast that didn't come true is made up for by the next answers, like any other cost.
@@ -809,17 +845,20 @@ class Engine:
             c["chat"], cfg["model"], offer["name"], c["parts"], CACHE_ASKED if c.get("asked") else CACHE_LIFE))
 
     def plan(self, cfg, body, prompt_est, raw_est, unwanted):
-        """Prepares a request of the agent for caching: its providers from the best one, and the fields it needs."""
+        """Prepares a request for caching: its providers from the best one, and the fields it needs."""
         c = cfg["cache"]
         c.update(parts=self.held.parts(body), ratio=prompt_est / max(raw_est, 1))
-        body["session_id"] = c["chat"]   # a random name of the chat: helps to reach the same cache
+        if "prompt_cache_key" not in body:   # Codex names its conversations itself
+            body.setdefault("session_id", c["chat"])   # a name that says nothing: helps to reach the same cache
         offers = [o for o in self.usable(cfg, prompt_est) if not {o["slug"], o["slug"].split("/")[0]} & unwanted]
         if cfg["model"].startswith("anthropic/") and offers:
             # Claude holds a prompt only when asked and charges more for it, so the next step must come in time
             c["asked"] = True
+            marked = unmarked(body) != body   # the app has asked already, as Claude Code does
             pay = min(self.prompt_prices(cfg, o)[0] * prompt_est + price(o, "completion") * USUAL_ANSWER for o in offers)
-            c["asked"] = not cfg["budget_month"] or pay * month_seconds(cfg["hours_per_day"]) / cfg["budget_month"] < 0.8 * CACHE_ASKED
-            if c["asked"]:
+            c["asked"] = marked or c["ahead"] > 0 and (
+                not cfg["budget_month"] or pay * month_seconds(cfg["hours_per_day"]) / cfg["budget_month"] < 0.8 * CACHE_ASKED)
+            if c["asked"] and not marked:
                 body["cache_control"] = {"type": "ephemeral"}
 
         def cost(offer):
@@ -842,7 +881,9 @@ class Engine:
 
     @staticmethod
     def cached(usage):
-        return ((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        """How many tokens of the prompt came from the cache, in any of the three formats."""
+        usage = usage or {}
+        return (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or (usage.get("cached") or [0])[0]
 
     def bill(self, cfg, up, prompt_est):
         """Tokens in, tokens out, cost and how many seconds of the budget they take."""
@@ -881,7 +922,7 @@ class Engine:
             return before
         tokens_in, tokens_out, cost, hold = self.bill(cfg, up, prompt_est)
         self.usage.learn(cfg["model"], (up.usage or {}).get("prompt_tokens"), up.raw_est)
-        cached = self.cached(up.usage) if cfg.get("cache") else 0
+        cached = self.cached(up.usage or up.early) if cfg.get("cache") else 0
         if not cached:   # others may have to pay the full price
             self.last_price[cfg["model"]] = cost / max(tokens_in + 5 * tokens_out, 1)
         now, before = time.monotonic(), max(before, started)
@@ -897,7 +938,7 @@ class Engine:
             self.remember(cfg, up, tokens_in, tokens_out, cached, hold)
         try:
             u = up.usage or up.early or {}
-            self.usage.add(cost, tokens_in, tokens_out, cfg, worked, self.cached(u) or (u.get("cached") or [0])[0])
+            self.usage.add(cost, tokens_in, tokens_out, cfg, worked, self.cached(u))
         except OSError as e:
             self.log(f"Couldn't save usage: {e}")
         self.log(f"Done: {tokens_in:.0f} in / {tokens_out:.0f} out tokens, ${cost:.6f}, {now - started:.0f} s"
@@ -906,12 +947,14 @@ class Engine:
         return after
 
     def remember(self, cfg, up, tokens_in, tokens_out, cached, hold):
-        """What this request of the agent tells about the next ones."""
-        c, offer = cfg["cache"], self.offer(cfg, up.provider, tokens_in)
+        """What this request tells about the next ones."""
+        c, offer = cfg["cache"], self.offer(cfg, up.provider or next((o["name"] for o in cfg["best"]), ""), tokens_in)
         if not up.usage or not offer:
             return
         repeated = c["ratio"] * self.held.repeated(c["chat"], cfg["model"], offer["name"], c["parts"], math.inf)   # however late: this shows what it still holds
         self.held.learn(c["chat"], cfg["model"], offer, c.get("asked"), c["parts"], up.finished or time.monotonic(), min(repeated, tokens_in), cached)
+        if c.get("proxy"):   # only our own chats show their speeds
+            return
         write = self.token_seconds(cfg, tokens_in, up.provider)[1]
         read = hold - tokens_out * write
         if len(self.paces) > 100:
@@ -1085,7 +1128,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def config_for(self, body):
         """Which model, budget and speeds the request gets."""
-        return dict(self.engine.cfg)
+        cfg = dict(self.engine.cfg)
+        if cfg.get("proxy_cache"):   # an app without tools rarely sends the next request in time
+            cfg["cache"] = {"chat": Held.name(body), "ahead": 4 if body.get("tools") else 0, "proxy": True}
+        return cfg
 
     def serve(self, body, cfg, lane):
         """Serves one request as fast as the budget allows."""
@@ -1135,10 +1181,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             engine.state = f"reading the prompt (~{prompt_est:.0f} tokens{held})"
             engine.log(f"Request: ~{prompt_est:.0f} tokens, reading for {read_done - started:.0f} s")
-            if not cfg["parallel_read"] and not caching:   # a cache doesn't wait
+            if not cfg["parallel_read"] and (not caching or caching.get("proxy")):   # the agent's cache doesn't wait
                 self.sleep_until(read_done)
-            up = Upstream(body, cfg["api_key"], self.form, {
-                k: self.headers[k] for k in ("anthropic-version", "anthropic-beta") if self.headers.get(k)})
+            headers = {k: self.headers[k] for k in ("anthropic-version", "anthropic-beta") if self.headers.get(k)}
+            if caching and self.form is Responses:
+                headers["X-OpenRouter-Metadata"] = "enabled"
+            up = Upstream(body, cfg["api_key"], self.form, headers)
             # The size of a picture or a file is only a guess, there is nothing to learn from it
             up.raw_est = 0 if has_media(body.get("messages") or body.get("input")) else raw_est
             up.start()
@@ -3130,7 +3178,7 @@ class App:
         cfg, engine, used = self.engine.cfg, self.engine, self.engine.usage.get()
         return {"id": cfg["model"], "read": cfg["read_tps"], "write": cfg["write_tps"],
                 "budget": cfg["budget_month"], "hours": cfg["hours_per_day"], "port": cfg["port"],
-                "parallel": cfg["parallel_read"], "auto": cfg["auto_speed"], "prices": self.prices_version,
+                "parallel": cfg["parallel_read"], "auto": cfg["auto_speed"], "proxy_cache": cfg["proxy_cache"], "prices": self.prices_version,
                 "has_key": key_ok(cfg["api_key"]), "running": bool(engine.server), "once": self.once,
                 "state": engine.state, "queue": engine.queued()[1], "spent": used["cost"], "profiles": used["profiles"],
                 "log": "\n".join(self.lines)}
@@ -3408,7 +3456,7 @@ class AppHandler(Handler):
     def config_for(self, body):
         profile, cache = body.pop("profile", None), body.pop("agent_cache", None)
         if not profile:
-            return super().config_for(body)
+            return dict(self.engine.cfg)
         cfg = self.app.chat_config(body.get("model"), profile)
         return {**cfg, "cache": dict(cache)} if cache else cfg   # only the agent asks for it
 
