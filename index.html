@@ -95,7 +95,6 @@ button.blue { background: var(--blue); color: #fff; }
 #bar form { display: flex; gap: 16px; align-items: center; padding-block: 12px; }
 #chosen { flex: 1; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
 #chosen small { display: block; font-weight: 400; font-size: 14px; color: var(--muted); }
-#key { font: inherit; color: var(--ink); height: 48px; width: 240px; padding: 0 14px; background: var(--soft); border: 1px solid var(--line); border-radius: 12px; }
 
 dialog { color: var(--ink); background: var(--bg); border: 0; padding: 0; border-radius: 18px; box-shadow: 0 24px 80px rgb(0 0 0 / .35); }
 dialog::backdrop { background: rgb(8 12 40 / .55); }
@@ -121,7 +120,6 @@ dialog h2 { font-size: 22px; line-height: 1.2; margin: 0; }
   #cap { width: auto; margin: 0 8px 10px; }
   #bar form { flex-wrap: wrap; gap: 8px; }
   #chosen { flex-basis: 100%; }
-  #key { flex: 1 1 100%; }
   #bar button { flex: 1; }
   #bar button { padding-inline: 16px; }
 }
@@ -413,8 +411,7 @@ code, pre { font-family: Consolas, ui-monospace, monospace; }
 <div id="bar" hidden>
   <form id="save" class="in" autocomplete="off">
     <div id="chosen"></div>
-    <input id="key" type="password" placeholder="OpenRouter key (optional)" aria-label="OpenRouter key (optional)" autocomplete="off" title="The key isn't sent anywhere, only written to the file">
-    <button id="use">Download config</button>
+    <button id="use" hidden>Use in proxy</button>
     <button id="open" class="blue" type="button">Open chat</button>
   </form>
 </div>
@@ -587,11 +584,9 @@ code, pre { font-family: Consolas, ui-monospace, monospace; }
     <p class="bad" id="setupBad" role="alert" hidden></p>
     <div class="btns">
       <button id="quit" class="plain" type="button">Quit program</button>
-      <button id="import" class="plain" type="button">Import config</button>
       <button id="setupNo" class="plain" type="button">Cancel</button>
       <button>Save</button>
     </div>
-    <input id="importFile" type="file" accept=".json,application/json" hidden>
   </form>
 </dialog>
 
@@ -645,7 +640,6 @@ const LOGOS = {
 };
 const $ = id => document.getElementById(id);
 const DAYS = 31, STEP = 30;
-const KEY_HINT = "PASTE_KEY_HERE";   // the program recognises this placeholder and asks for the key
 const TEXT = "This is how the model's answer will look on your budget. The words appear at the same speed the proxy will keep. Change the amount or the hours and watch the pace change.".split(/(?<= )/);
 let models = [], best = {}, rows = [], chosen = null, limit = STEP, input = null;
 
@@ -775,22 +769,9 @@ function play(tps) {
   })();
 }
 
-$("save").onsubmit = e => {
+$("save").onsubmit = e => {   // only the program shows this button
   e.preventDefault();
-  const r = rows.find(r => r.id === chosen);
-  if (!r) return;
-  if (LOCAL) return applyChosen().then(() => { $("use").textContent = "Applied"; setTimeout(() => { $("use").textContent = "Use in proxy"; }, 1500); }, fail);
-  const config = {
-    api_key: $("key").value.trim() || KEY_HINT,
-    model: r.id, read_tps: r.read, write_tps: r.write,
-    hours_per_day: input.hours, budget_month: input.budget, parallel_read: true,
-  };
-  const url = URL.createObjectURL(new Blob([JSON.stringify(config, null, 2)], { type: "application/json" }));
-  const a = Object.assign(el("a"), { href: url, download: `ai_extender_${r.id.replace(/[^\w.-]+/g, "_")}.json` });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  applyChosen().then(() => { $("use").textContent = "Applied"; setTimeout(() => { $("use").textContent = "Use in proxy"; }, 1500); }, fail);
 };
 
 /* ── Download ── On GitHub Pages the repository is known from the address, so forks link to their own releases */
@@ -805,8 +786,7 @@ if (SYSTEM) $("download").textContent = `Download for ${SYSTEM}`;
 const TOKEN = new URLSearchParams(location.search).get("app");
 const LOCAL = !!TOKEN && location.protocol === "http:";
 let chats = {}, profiles = {}, chat = null, job = null, chatKey = "", afterKey = null, appState = null;
-const keyOk = k => /^[\x21-\x7e]+$/.test(k) && k !== KEY_HINT;
-const currentKey = () => chatKey || $("key").value.trim();
+const keyOk = k => /^[\x21-\x7e]+$/.test(k);
 const estTokens = s => { const latin = s.replace(/[^\x00-\x7f]/g, "").length; return latin / 4 + (s.length - latin) / 2.2; };
 const monthSeconds = p => DAYS * p.hours * 3600;
 const button = (text, onclick, cls = "s") => Object.assign(el("button", cls, text), { type: "button", onclick });
@@ -925,12 +905,11 @@ $("ask").querySelector("form").onsubmit = async e => {
   $("ask").close();
   afterKey?.();
 };
-$("key").addEventListener("change", () => { const key = $("key").value.trim(); if (!LOCAL && keyOk(key)) rememberKey(key); });   // the newest key wins
-$("forget").onclick = () => { rememberKey(""); $("key").value = ""; $("prefs").close(); };
+$("forget").onclick = () => { rememberKey(""); $("prefs").close(); };
 $("rekey").onclick = () => { $("prefs").close(); askKey(); };
 
 /* ── Opening chats ── */
-const hasKey = () => LOCAL ? appState.has_key : keyOk(currentKey());
+const hasKey = () => LOCAL ? appState.has_key : keyOk(chatKey);
 $("open").onclick = async () => {
   if (LOCAL) try { await applyChosen(); } catch (err) { return fail(err); }
   hasKey() ? startChat() : askKey(startChat);
@@ -1762,7 +1741,7 @@ async function receive(body, signal, inbox) {
   try {
     const res = await fetch(LOCAL ? "/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions", {
       method: "POST", signal, body: JSON.stringify(body),
-      headers: { "Content-Type": "application/json", ...LOCAL ? { "X-App-Token": TOKEN } : { Authorization: "Bearer " + currentKey() } },
+      headers: { "Content-Type": "application/json", ...LOCAL ? { "X-App-Token": TOKEN } : { Authorization: "Bearer " + chatKey } },
     });
     if (!res.ok) {
       const err = await res.json().catch(() => null);
@@ -2637,12 +2616,18 @@ function showMost() {
   // The speeds the current price gives; without a budget there is nothing to calculate from
   const auto = $("s_auto_speed").checked && Number($("s_budget_month").value) > 0, m = auto && models.find(m => m.id === appState.id);
   const hours = Number($("s_hours_per_day").value), best = m && hours > 0 && modelsFor({ budget: Number($("s_budget_month").value), hours }, [m], true)[0];
-  $("s_read_tps").disabled = $("s_write_tps").disabled = !!auto;
+  const none = $("s_auto_speed").checked && !appState.id;   // no model yet, so there are no speeds to show
+  for (const k of ["read_tps", "write_tps"]) {
+    const field = $("s_" + k);
+    field.disabled = auto || none;
+    if (none) field.value = ""; else if (field.placeholder) field.value = appState[FIELDS[k]];
+    field.placeholder = none ? "After you choose a model" : "";
+  }
   if (best) { $("s_read_tps").value = best.read; $("s_write_tps").value = best.write; }
   const r = activeModel(), n = k => Number($("s_" + k).value), sec = DAYS * n("hours_per_day") * 3600;
   const side = (tps, cost) => cost ? tps ? tps * sec * cost / 1e6 : Infinity : 0;
   const most = r && models.length ? Math.max(side(n("read_tps"), r.pi), side(n("write_tps"), r.po)) : NaN;
-  $("most").textContent = !r ? "" : `${r.name}: ` + (most === Infinity ? "spending isn't limited by these speeds" : isNaN(most) ? "the price isn't known yet" : `up to $${most.toFixed(2)} a month at these speeds`) + ". A speed of 0 means unlimited.";
+  $("most").textContent = none ? "" : (!r ? "" : `${r.name}: ` + (most === Infinity ? "spending isn't limited by these speeds" : isNaN(most) ? "the price isn't known yet" : `up to $${most.toFixed(2)} a month at these speeds`) + ". ") + "A speed of 0 means unlimited.";
 }
 $("setup").onclick = () => {
   for (const k in FIELDS) $("s_" + k).value = appState[FIELDS[k]];
@@ -2665,23 +2650,6 @@ $("setupForm").onsubmit = async e => {
   if (key) changes.api_key = key;
   try { await config(changes); $("setupBox").close(); } catch (err) { setupFail(err); }
 };
-$("import").onclick = () => $("importFile").click();
-$("importFile").onchange = async () => {
-  const file = $("importFile").files[0];
-  $("importFile").value = "";
-  if (!file) return;
-  try {
-    const raw = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
-    if (!raw?.model) throw new Error("The file doesn't name a model.");
-    if (!keyOk(String(raw.api_key || ""))) delete raw.api_key;
-    if (appState.running) delete raw.port;
-    raw.auto_speed ??= true;
-    await config(raw);
-    $("setupBox").close();
-    syncLocal();
-    if (!appState.has_key) askKey();
-  } catch (err) { setupFail(err instanceof SyntaxError ? new Error("This isn't a valid config file.") : err); }
-};
 $("quit").onclick = async () => {
   if (!confirm("Quit AI Extender? The proxy and the terminal will stop.")) return;
   await api("quit").catch(() => {});
@@ -2699,9 +2667,9 @@ function syncLocal() {
 async function startLocal() {
   for (const id of ["proxy", "setup", "power"]) $(id).hidden = false;
   $("chat").classList.add("app");
-  $("key").hidden = $("agreeRow").hidden = true;
+  $("use").hidden = false;
+  $("agreeRow").hidden = true;
   $("agree").required = false;
-  $("use").textContent = "Use in proxy";
   $("askTitle").textContent = "Enter your OpenRouter key";
   $("ask").querySelector("button:not([type])").textContent = "Save key";
   $("promises").replaceChildren(el("li", "", "The key goes only to OpenRouter."), el("li", "", "It is saved unencrypted in ai_extender_config.json on this computer."));

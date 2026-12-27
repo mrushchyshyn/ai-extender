@@ -207,6 +207,10 @@ class Proxy(Base):
         self.assertIn(b"[DONE]", data)
         self.assertAlmostEqual(time.monotonic() - start, 1.5, delta=0.4)   # 10 / 100 + 140 / 100
 
+    def test_first_config(self):
+        cfg = ax.clean_config({"api_key": "PASTE_KEY_HERE"})   # an old file without a key
+        self.assertEqual((cfg["api_key"], cfg["read_tps"], cfg["write_tps"]), ("", 0, 0))
+
     def test_model_comes_from_the_config(self):
         _, port = self.engine()
         post(port, "/v1/chat/completions", message(model="other", models=["z"]))

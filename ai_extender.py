@@ -63,7 +63,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 FROZEN = getattr(sys, "frozen", False)   # the compiled program: its data is kept next to the .exe
 HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG_FILE = HERE / "ai_extender_config.json"
@@ -90,8 +90,8 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEFAULTS = {
     "api_key": "",
     "model": "",
-    "read_tps": 50.0,            # 0 = unlimited
-    "write_tps": 10.0,           # 0 = unlimited
+    "read_tps": 0.0,             # 0 = unlimited
+    "write_tps": 0.0,            # 0 = unlimited
     "hours_per_day": 24.0,
     "budget_month": 0.0,         # 0 = no limit
     "parallel_read": True,
@@ -103,8 +103,8 @@ DEFAULTS = {
 # ───────────────────────────── config ─────────────────────────────
 
 def key_ok(key):
-    """The key is filled in and isn't the placeholder from the HTML page."""
-    return bool(key) and key != "PASTE_KEY_HERE" and key.isascii() and key.isprintable() and " " not in key
+    """The key is filled in and can be sent in a header."""
+    return bool(key) and key.isascii() and key.isprintable() and " " not in key
 
 
 def clean_config(raw):
@@ -114,6 +114,8 @@ def clean_config(raw):
     cfg = dict(DEFAULTS)
     for name in ("api_key", "model"):
         cfg[name] = str(raw.get(name) or "").strip()
+    if cfg["api_key"] == "PASTE_KEY_HERE":   # the config files of older versions had this instead of a key
+        cfg["api_key"] = ""
     limits = {
         "read_tps": (0, 1e9, "Reading speed"),
         "write_tps": (0, 1e9, "Answer speed"),

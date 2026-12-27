@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1
+
+- The settings no longer show made-up speeds before a model is chosen. In a new installation they are unlimited until there is a budget
+- Config files can't be downloaded or imported any more: the program keeps its settings by itself. On the web page the key is asked for only when a chat needs it
+- An old config file without a key no longer stops the program from saving its settings
+
 ## 1.3.0
 
 - Two experimental settings of the agent, both off by default. **Enable caching**: the agent rereads the conversation faster, because providers charge less for what they have just read. **Smart summarizing**: in long tasks the agent writes short notes and reads them instead of its older steps.
