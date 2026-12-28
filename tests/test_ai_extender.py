@@ -5,6 +5,7 @@ import http.client
 import importlib.util
 import io
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -399,6 +400,106 @@ class Program(Base):
         chat.open_folder(str(self.dir / "work"))
         chat.new_chat()
         return chat
+
+    def test_settings_of_other_apps(self):
+        model = {**MODEL, "id": "a/b-1:free", "name": "B", "context_length": 100000}
+        with mock.patch.object(cli.Path, "home", return_value=self.dir):
+            args, _ = cli.app_command("claude", model, 8787)
+            self.assertEqual(args[0], "--settings")
+            path = Path(args[1])
+            own = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((own["env"]["ANTHROPIC_BASE_URL"], own["env"]["ANTHROPIC_MODEL"]), ("http://127.0.0.1:8787", "a/b-1:free"))
+            path.write_text(json.dumps({"theme": "dark", "env": {"MINE": "1", "ANTHROPIC_MODEL": "old"}}), encoding="utf-8")
+            cli.app_command("claude", model, 8787)   # what the user has added stays
+            new = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((new["theme"], new["env"]), ("dark", {"MINE": "1", **own["env"]}))
+            _, env = cli.app_command("opencode", model, 8787)
+            self.assertIn("a/b-1:free", json.loads(Path(env["OPENCODE_CONFIG"]).read_text(encoding="utf-8"))["provider"]["ai-extender"]["models"])
+            path.write_text("{broken", encoding="utf-8")
+            with self.assertRaisesRegex(cli.Failure, "Couldn't read"):
+                cli.app_command("claude", model, 8787)
+            self.assertEqual(path.read_text(encoding="utf-8"), "{broken")
+
+            args = cli.app_command("codex", model, 8787)[0]   # nothing is written
+            self.assertEqual(args[::2], ["-c"] * 8)
+            self.assertIn("model=a/b-1:free", args)
+            self.assertIn("model_providers.ai-extender.base_url=http://127.0.0.1:8787/v1", args)
+            self.assertEqual([x.name for x in self.dir.iterdir() if x.is_dir()], [".ai-extender"])
+            with self.assertRaises(cli.Failure):
+                cli.app_command("claude", {**model, "id": 'a/b" & calc'}, 8787)
+
+    def test_unknown_home_folder(self):
+        chat = self.terminal()
+        with mock.patch.object(cli.Path, "expanduser", side_effect=RuntimeError("no home")), self.assertRaises(cli.Failure):
+            chat.open_folder("~nobody")
+
+    def test_proxy_screen(self):
+        terminal = cli.Cli(cli.Program(f"http://127.0.0.1:{self.port}/?app={self.app.token}"))
+        heard = []
+        self.app.heard = heard.append
+        for i in range(12):
+            self.app.log(f"Request {i}")
+        self.app.log("Error 400: 错误\nsecond\x1b[2J line " + "x" * 300)
+        self.assertEqual(len(heard), 13)   # the file gets every event
+        terminal.state = terminal.program.call("state")
+        for width, height in ((120, 40), (80, 24), (60, 20), (20, 5)):
+            lines = terminal.proxy_screen("", ["Press Ctrl+C to stop."], width, height)
+            self.assertLessEqual(len(lines), height)
+            self.assertLess(max(map(len, lines)), width)
+            self.assertFalse([x for x in lines if "\n" in x or "\x1b" in x])
+            if height > 20:
+                shown = [x[10:] for x in lines if re.match(r"\d\d:\d\d:\d\d  ", x)]
+                self.assertEqual(shown[:-1], [f"Request {i}" for i in range(3, 12)])
+                self.assertTrue(shown[-1].startswith("Error 400: 错误 second[2J line x"))
+                self.assertIn(cli.profile_name(terminal.state), "\n".join(lines))
+                self.assertIn("Spent this month", "\n".join(lines))
+        self.assertEqual(cli.cut("\x1b[2mab错误\x1b[0m", 5), "\x1b[2mab错\x1b[0m")
+        self.assertIn("5 Model  6 Profile  7 Caching", "\n".join(terminal.proxy_screen("", [], 120, 40, keys=True)))
+
+    def test_proxy_screen_changes_model_and_profile(self):
+        terminal = cli.Cli(cli.Program(f"http://127.0.0.1:{self.port}/?app={self.app.token}"))
+        terminal.config(api_key="k", model="m/x", budget_month=10, hours_per_day=8, auto_speed=True)
+        now = lambda: [terminal.program.call("state")[k] for k in ("id", "budget", "hours")]
+        shape = {"input_modalities": ["text"], "output_modalities": ["text"]}
+        models = {m["id"]: m for m in ({**MODEL, "architecture": shape}, {**MODEL, "id": "m/plain", "architecture": shape, "supported_parameters": [], "context_length": 32000})}
+        lists = []
+
+        def press(key, choice, *answers):
+            def choose(title, header, find, words="", current=None):
+                lists.append([value for value, _ in find("")])
+                self.assertIn(current, lists[-1])
+                return choice
+            with mock.patch.object(cli, "choose", choose), mock.patch("builtins.input", side_effect=answers), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                terminal.press(key)
+            return out.getvalue()
+        with mock.patch.object(self.app.engine, "prices", models):
+            self.assertIn("holds 32k tokens", press("5", "m/plain", ""))   # other apps may use a model without tools
+            self.assertEqual(now(), ["m/plain", 10, 8])
+            press("5", None)
+            press("6", "new", "20", "six", "6")
+            self.assertEqual(now(), ["m/plain", 20, 6])
+            press("6", "new", KeyboardInterrupt)
+            press("6", None)
+            self.assertEqual(now(), ["m/plain", 20, 6])
+            for name, budget, hours in (("10-8", 10, 8), ("20-6", 20, 6)):   # unused profiles stay in the list
+                self.assertIn(name, lists[-1])
+                press("6", name)
+                self.assertEqual(now(), ["m/plain", budget, hours])
+            terminal.program.call("put", kind="profile", item={"id": "10-8", "budget": 10, "hours": 8})   # an open window
+            press("6", "new", "0", "24")
+            self.assertIn("10-8", lists[-1])
+            state = terminal.program.call("state")
+            self.assertEqual((state["budget"], state["read"], state["write"]), (0, 0, 0))   # no limit
+            press("6", "20-6")
+            self.assertGreater(terminal.program.call("state")["write"], 0)
+        for on in (True, False):
+            press("7", None)
+            self.assertEqual(terminal.program.call("state")["proxy_cache"], on)
+            self.assertIn("on, experimental" if on else "off", "\n".join(terminal.proxy_screen("", [], 120, 40)))
+        with mock.patch.object(self.app, "do_models", side_effect=ax.ApiError(502, "no internet")):
+            press("5", None, "")   # says so and waits for Enter
+        self.assertEqual(now(), ["m/plain", 20, 6])
 
     def test_agent_changes_files_and_puts_them_back(self):
         chat = self.terminal()

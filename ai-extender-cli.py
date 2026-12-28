@@ -3,7 +3,8 @@
 
 Run:     python ai-extender-cli.py               the agent, with the proxy for other apps working beside it
          python ai-extender-cli.py C:\\project   the same, in this folder
-         python ai-extender-cli.py --proxy       only the proxy, prints what it is doing
+         python ai-extender-cli.py --proxy       only the proxy, shows its budget and last events;
+                                                 all the events are in ai_extender_proxy.log
          python ai-extender-cli.py -p "Task"     does one task, prints the answer and exits; text can also be piped in.
                                                  It only reads files then; --yes lets it change them and run commands
 Files:   keep ai_extender.py and index.html next to this file. The key, settings, chats and monthly spending are
@@ -16,11 +17,15 @@ import http.client
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -33,6 +38,7 @@ except ImportError:
 # The same models as on the page: text only, with a known price
 NOT_TEXT = re.compile(r"^(morph|relace|scaledown|openrouter)/|guard|moderation|embed|rerank|classif|reward|\bocr\b", re.I)
 BAR = 20   # characters in a bar
+EVENTS, LEAST = 10, 3   # of the proxy on the screen; the least in a very low window
 HELP = """\
 /new                 start a new chat
 /chats               open a saved chat
@@ -93,6 +99,7 @@ def prepare_screen():
 
 
 COLOR = False
+INSIDE = False   # one of the still screens is shown
 try:   # arrows, history and long lines in the message; Windows has its own
     import readline
 except ImportError:
@@ -119,6 +126,29 @@ def dim(text):
 def clean(text):
     """The model's text without control characters, which could rewrite the screen."""
     return "".join(c for c in text if c in "\n\t" or (c >= " " and not "\x7f" <= c <= "\x9f"))
+
+
+def cut(text, width):
+    """As much of a line as fits into this width. Colours take no place."""
+    out = ""
+    for part in re.split(r"(\x1b\[[\d;]*m)", text):
+        if part.startswith("\x1b"):
+            out += part
+            continue
+        for c in part:
+            width -= 2 if unicodedata.east_asian_width(c) in "WF" else 0 if unicodedata.combining(c) else 1
+            if width < 0:
+                break
+            out += c
+    return out
+
+
+def on_screen():
+    """True if this terminal can show a still screen: not a file, and not a job in the background."""
+    try:
+        return COLOR and (os.name == "nt" or os.getpgrp() == os.tcgetpgrp(sys.stdout.fileno()))
+    except OSError:
+        return False
 
 
 def money(x):
@@ -261,42 +291,71 @@ class Keys:
         return self.PLAIN.get(key, key if key.isprintable() else "")
 
 
+@contextlib.contextmanager
+def own_screen():
+    """A screen of its own without the cursor, which leaves no traces. Inside another one it leaves an empty screen."""
+    global INSIDE
+    inside, INSIDE = INSIDE, True
+    print("\x1b[?25l" if inside else "\x1b[?1049h\x1b[?25l", end="", flush=True)
+    try:
+        yield
+    finally:
+        INSIDE = inside
+        print("\x1b[H\x1b[J\x1b[?25h" if inside else "\x1b[?25h\x1b[?1049l", end="", flush=True)
+
+
 def pick(title, header, find, words="", current=None):
     """A list over the whole screen with search as you type. find(words) returns [(value, text)].
     Returns the chosen value, or None after Esc."""
     items, top = find(words), 0
     at = next((i for i, (value, _) in enumerate(items) if value == current), 0)
-    print("\x1b[?1049h\x1b[?25l", end="")
-    try:
-        with Keys() as keys:
-            while True:
-                width, height = shutil.get_terminal_size()
-                page = max(1, height - 6)
-                at = max(0, min(at, len(items) - 1))
-                top = max(0, min(max(top, at - page + 1), at, max(0, len(items) - page)))
-                cut = lambda text: text[:max(1, width - 1)]
-                rows = [paint("1", cut(title)), cut(f"Search: {words}_"), dim(cut("  " + header))]
-                for i, (value, text) in enumerate(items[top:top + page], top):
-                    line = cut(("> " if i == at else "  ") + text)
-                    rows.append(paint("7", line) if i == at else line)
-                if not items:
-                    rows.append("  Nothing found")
-                rows += [""] * (page + 3 - len(rows))
-                place = f"{at + 1} of {len(items)}" if items else "0"
-                rows += ["", dim(cut(f"{place} · type to search, arrows and PgUp/PgDn to move, Enter to choose, Esc to cancel"))]
-                print("\x1b[H" + "\x1b[K\n".join(rows) + "\x1b[K\x1b[J", end="", flush=True)
-                key = keys.read()
-                if key == "enter" and items:
-                    return items[at][0]
-                if key == "esc":
-                    return None
-                if key in ("up", "down", "pgup", "pgdn", "home", "end"):
-                    at += {"up": -1, "down": 1, "pgup": -page, "pgdn": page, "home": -len(items), "end": len(items)}[key]
-                elif key == "back" or len(key) == 1:
-                    words = words[:-1] if key == "back" else words + key
-                    items, at, top = find(words), 0, 0
-    finally:
-        print("\x1b[?25h\x1b[?1049l", end="", flush=True)
+    with own_screen(), Keys() as keys:
+        keys.forget()
+        while True:
+            width, height = shutil.get_terminal_size()
+            page = max(1, height - 6)
+            at = max(0, min(at, len(items) - 1))
+            top = max(0, min(max(top, at - page + 1), at, max(0, len(items) - page)))
+            cut = lambda text: text[:max(1, width - 1)]
+            rows = [paint("1", cut(title)), cut(f"Search: {words}_"), dim(cut("  " + header))]
+            for i, (value, text) in enumerate(items[top:top + page], top):
+                line = cut(("> " if i == at else "  ") + text)
+                rows.append(paint("7", line) if i == at else line)
+            if not items:
+                rows.append("  Nothing found")
+            rows += [""] * (page + 3 - len(rows))
+            place = f"{at + 1} of {len(items)}" if items else "0"
+            rows += ["", dim(cut(f"{place} · type to search, arrows and PgUp/PgDn to move, Enter to choose, Esc to cancel"))]
+            print("\x1b[H" + "\x1b[K\n".join(rows) + "\x1b[K\x1b[J", end="", flush=True)
+            while not keys.ready(0.5):   # read() alone would leave the Windows console without echo if the program is quit now
+                pass
+            key = keys.read()
+            if key == "enter" and items:
+                return items[at][0]
+            if key == "esc":
+                return None
+            if key in ("up", "down", "pgup", "pgdn", "home", "end"):
+                at += {"up": -1, "down": 1, "pgup": -page, "pgdn": page, "home": -len(items), "end": len(items)}[key]
+            elif key == "back" or len(key) == 1:
+                words = words[:-1] if key == "back" else words + key
+                items, at, top = find(words), 0, 0
+
+
+def patiently(work):
+    """Does this in a thread: on Windows Ctrl+C can't interrupt a request."""
+    failed = []
+
+    def run():
+        try:
+            work()
+        except Failure as e:
+            failed.append(e)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(0.2)
+    if failed:
+        raise failed[0]
 
 
 def choose(title, header, find, words="", current=None):
@@ -411,6 +470,89 @@ class Program:
                 raise Lost("AI Extender was closed. Start it again.") from None   # a new copy has taken its place, without that work
 
 
+# ───────────────────────────── other apps ─────────────────────────────
+
+# key on the proxy's screen -> name, command, how to install it. The page has the same commands and settings: AGENTS in index.html
+APPS = {
+    "1": ("Claude Code", "claude", "npm install -g @anthropic-ai/claude-code"),
+    "2": ("Codex", "codex", "npm install -g @openai/codex"),
+    "3": ("OpenCode", "opencode", "npm install -g opencode-ai"),
+    "4": ("AI Extender agent", None, None),
+}
+CHANGES = {"5": "Model", "6": "Profile", "7": "Caching"}   # more keys there: digits are the same in every keyboard layout
+TERMINALS = (("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"),
+             ("kitty",), ("alacritty", "-e"), ("xterm", "-e"))
+
+
+def merged(old, new):
+    """The old settings with ours in place of the same ones."""
+    return {**old, **{k: merged(old[k], v) if isinstance(v, dict) and isinstance(old.get(k), dict) else v for k, v in new.items()}}
+
+
+def app_command(command, model, port):
+    """Settings only for the work through the proxy, so that the app's usual ones stay as they are: in the command itself or in
+    a file of their own. Returns the arguments that start the app with them, and the variables it needs."""
+    if not re.fullmatch(r"[\w.:~/-]+", model["id"], re.A):   # it goes into files and commands
+        raise Failure(f"The model {model['id']} has an unusual name, choose another one.")
+    size, url = max(8000, ax.context_length(model)), f"http://127.0.0.1:{port}"
+    home = Path.home() / ".ai-extender"
+    if command == "codex":
+        provider = {"name": "AI Extender", "base_url": url + "/v1", "wire_api": "responses", "stream_idle_timeout_ms": 3600000}
+        ours = {"model": model["id"], "model_provider": "ai-extender", "model_context_window": size, "web_search": "disabled",
+                **{"model_providers.ai-extender." + k: v for k, v in provider.items()}}
+        return [x for k, v in ours.items() for x in ("-c", f"{k}={v}")], {}
+    if command == "claude":
+        path, args, env = home / "claude.json", ["--settings", str(home / "claude.json")], {}
+        ours = {"env": {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "ai-extender", "ANTHROPIC_API_KEY": "",
+                        "ANTHROPIC_MODEL": model["id"], "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(size),
+                        "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1", "API_TIMEOUT_MS": "86400000"}}
+    else:
+        path, args, env = home / "opencode.json", [], {"OPENCODE_CONFIG": str(home / "opencode.json")}
+        ours = {"$schema": "https://opencode.ai/config.json", "model": "ai-extender/" + model["id"], "small_model": "ai-extender/" + model["id"],
+                "provider": {"ai-extender": {
+                    "npm": "@ai-sdk/openai-compatible", "name": "AI Extender",
+                    "options": {"baseURL": url + "/v1", "apiKey": "ai-extender", "timeout": False},
+                    "models": {model["id"]: {"name": clean(model.get("name") or model["id"]),
+                                             "limit": {"context": size, "output": min(16384, size // 4)}}}}}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        old = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+        if not isinstance(old, dict):
+            raise ValueError("it isn't a list of settings")
+    except ValueError as e:
+        raise Failure(f"Couldn't read {path}: {e}. Correct or delete this file and try again.") from None
+    ax.write_json(path, merged(old, ours))
+    return args, env
+
+
+def new_window(args, folder, env):
+    """Runs a command in a new terminal window. The window stays open after it, so that an error can be read."""
+    if os.name == "nt":
+        line = " ".join(f'"{a}"' for a in args)
+        if str(folder).startswith("\\\\"):   # cmd can work in a network folder only through a drive letter, which pushd gives it
+            line, folder = f'pushd "{folder}" && {line}', None
+        subprocess.Popen(f'"{os.environ.get("COMSPEC", "cmd.exe")}" /k "{line}"', cwd=folder, env={**os.environ, **env},
+                         creationflags=subprocess.CREATE_NEW_CONSOLE)
+        return
+    line = f"cd {shlex.quote(str(folder))} && " + " ".join(
+        [f"{k}={shlex.quote(v)}" for k, v in env.items()] + [shlex.quote(a) for a in args])
+    stay = ["sh", "-c", "trap : INT; " + line + '; exec "${SHELL:-sh}"']   # Ctrl+C is for the app, not for the window
+    terminal = next((t for t in TERMINALS if shutil.which(t[0])), None)
+    if sys.platform == "darwin":
+        script = line.replace("\\", "\\\\").replace('"', '\\"')
+        start = ["osascript", "-e", f'tell application "Terminal" to do script "{script}"', "-e", 'tell application "Terminal" to activate']
+    elif os.environ.get("TMUX") and shutil.which("tmux"):
+        start = ["tmux", "new-window", *stay]
+    elif terminal and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        start = [*terminal, *stay]
+    else:
+        start = ["false"]
+    process = subprocess.Popen(start, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    with contextlib.suppress(subprocess.TimeoutExpired):   # it goes on as long as the window
+        if process.wait(1):
+            raise Failure(f"A new window can't be opened here. Run this in another terminal:\n\n{line}")
+
+
 # ───────────────────────────── agent ─────────────────────────────
 
 def suitable(m):
@@ -518,20 +660,27 @@ class Cli:
         if (budget, hours) == (now["budget"], now["hours"]) == (self.state["budget"], self.state["hours"]):
             return   # nothing changes, and speeds set by hand stay
         model = {"model": self.chat["model"]} if self.chat else {}
-        self.config(budget_month=budget, hours_per_day=hours, auto_speed=True, **model)
+        self.config(budget_month=budget, hours_per_day=hours, **self.speeds_for(budget), **model)
         if self.chat:
             self.chat["profile"] = self.profile_id(self.state)
+
+    @staticmethod
+    def speeds_for(budget):
+        """The program calculates the speeds from the budget. Without one nothing limits them."""
+        return {"auto_speed": True, **({} if budget else {"read_tps": 0, "write_tps": 0})}
 
     @staticmethod
     def id_of(p):
         """Named as on the page, so that both know the same budgets."""
         return "-".join(str(int(x)) if x == int(x) else repr(x) for x in (p["budget"], p["hours"]))
 
-    def profile_id(self, p):
-        """The id of a budget, which is saved if it is new."""
+    def profile_id(self, p, added=False):
+        """The id of a budget, which is saved if it is new. added: it stays in the lists even without chats and spending."""
         name = self.id_of(p)
-        if name not in self.program.call("load")["profile"]:
-            self.program.call("put", kind="profile", item={"id": name, "budget": p["budget"], "hours": p["hours"], "month": "", "spent": 0, "day": ""})
+        saved = self.program.call("load")["profile"].get(name)
+        if not saved or added and not saved.get("added"):
+            saved = saved or {"id": name, "budget": p["budget"], "hours": p["hours"], "month": "", "spent": 0, "day": ""}
+            self.program.call("put", kind="profile", item={**saved, "added": True} if added else saved)
         return name
 
     def used(self, p):
@@ -542,13 +691,14 @@ class Cli:
     def budget(self):
         return self.budget_of(self.chat) if self.chat else self.state
 
-    def choose_profile(self):
-        """As in the side panel of the window: another budget means another chat."""
+    def ask_profile(self):
+        """Another budget from the list, or a new one. None if nothing changes."""
         self.state, saved = self.program.call("state"), self.program.call("load")
         now, rows = self.id_of(self.budget()), []
         chats = sorted(saved["chat"].values(), key=lambda c: -c.get("updated", 0))
         known = {self.id_of(p): p for p in [self.budget(), self.state, *self.state["profiles"]]}
         known.update({c["profile"]: saved["profile"][c["profile"]] for c in chats if c["profile"] in saved["profile"]})
+        known.update({name: p for name, p in saved["profile"].items() if p.get("added")})
         for name, p in known.items():
             u, count = self.used(p), sum(c["profile"] == name for c in chats)
             spent = f"{money(u['spent'])} of ${p['budget']:g}" if p["budget"] else money(u["spent"])
@@ -557,12 +707,20 @@ class Cli:
         name = choose("Choose a profile", f"{'Profile':28}{'Spent this month':>19}{'Worked today':>18}{'Chats':>7}",
                       searchable(rows), current=now)
         if not name or name == now:
-            return
+            return None
         if name == "new":
             p = {"budget": self.ask_number("Dollars per month, 0 for no limit", 20, 0, 1e6), "hours": self.ask_number("Working hours per day", 8, 0.1, 24)}
-            name = self.profile_id(p)
-        else:
-            self.profile_id(known[name])
+            self.profile_id(p, added=True)
+            return p
+        return known[name]
+
+    def choose_profile(self):
+        """As in the side panel of the window: another budget means another chat."""
+        chosen = self.ask_profile()
+        if not chosen:
+            return
+        name = self.profile_id(chosen)
+        chats = sorted(self.program.call("load")["chat"].values(), key=lambda c: -c.get("updated", 0))
         last = next((c for c in chats if c["profile"] == name), self.chat)
         self.new_chat(name, last["model"])
         if self.state["running"] and name != self.id_of(self.state):
@@ -572,7 +730,7 @@ class Cli:
         self.state = self.program.call("state")   # the window may have changed it
         p = self.budget()   # the proxy for other apps switches to this model and budget too, as in the window
         if (model, p["budget"], p["hours"]) != (self.state["id"], self.state["budget"], self.state["hours"]):
-            self.config(model=model, budget_month=p["budget"], hours_per_day=p["hours"], auto_speed=True)
+            self.config(model=model, budget_month=p["budget"], hours_per_day=p["hours"], **self.speeds_for(p["budget"]))
         if self.chat:
             self.chat["model"] = model
             if self.chat["updated"]:
@@ -580,11 +738,11 @@ class Cli:
 
     def choose_model(self, words="", agent=True):
         if not self.models:
-            self.load_models()
+            patiently(self.load_models)
         p = self.budget()
         if not any(m["id"] == words for m in self.models):
             print(dim("Checking the prices…"))
-            self.load_best(self.models)
+            patiently(lambda: self.load_best(self.models))
         model = words if any(m["id"] == words and (can_work(m) or not agent) for m in self.models) else choose(
             f"Choose a model. Speeds are the maximum for {profile_name(p)}", MODEL_HEADER,
             lambda text: [(m["id"], model_line(m, read, write)) for m, read, write in
@@ -621,7 +779,7 @@ class Cli:
             return
         if self.wanted is None:
             self.ask_agent()
-        self.program.call("put", kind="ui", item={"id": "cli", "ready": True, "agent": self.wanted})
+        self.program.call("put", kind="ui", item={**saved, "id": "cli", "ready": True, "agent": self.wanted})
         print()
 
     def ask_agent(self):
@@ -700,15 +858,23 @@ class Cli:
             print(dim("The agent is still working in this chat."))
             self.follow(self.program.call("agent_watch", id=self.chat["id"]))
 
-    def show_model(self):
-        p, chat = self.budget(), self.chat
-        speeds, m = None, self.model()
-        same = (chat["model"], p["budget"], p["hours"]) == (self.state["id"], self.state["budget"], self.state["hours"])
-        if m and (self.state["auto"] or not same):   # otherwise they are set by hand
+    def speeds(self):
+        """The most that the budget allows for the model of the chat, or of the proxy without a chat."""
+        p, state, speeds, m = self.budget(), self.state, None, self.model()
+        same = not self.chat or (self.chat["model"], p["budget"], p["hours"]) == (state["id"], state["budget"], state["hours"])
+        if m and (state["auto"] or not same or not self.chat):   # otherwise they are set by hand
             self.load_best([m])
-            speeds = ax.budget_speeds(m, p["budget"], p["hours"], best_price(self.best, m, can_work(m)))
-        speeds = speeds or ((self.state["read"], self.state["write"]) if same else (0, 0))
-        print(f"{paint('1', chat['model'])}  {dim(f'{profile_name(p)}, reading up to {speed(speeds[0])} t/s, answer up to {speed(speeds[1])} t/s')}")
+            # The proxy counts on the cheapest provider, whatever the app sends
+            speeds = ax.budget_speeds(m, p["budget"], p["hours"], best_price(self.best, m, bool(self.chat) and can_work(m)))
+        by_hand = (state["read"], state["write"]) if same else (0, 0)
+        if speeds and not self.chat and not state["auto"]:   # the budget still slows down what is set by hand
+            speeds = [min(x, y) if x and y else x or y for x, y in zip(speeds, by_hand)]
+        read, write = speeds or by_hand
+        return f"reading up to {speed(read)} t/s, answer up to {speed(write)} t/s"
+
+    def show_model(self):
+        chat = self.chat
+        print(f"{paint('1', chat['model'])}  {dim(f'{profile_name(self.budget())}, {self.speeds()}')}")
         size, own = ax.context_length(self.model()), chat["settings"].get("context")
         print(dim(f"Folder: {self.folder}"))
         print(dim(f"Context: {tokens(min(own or size, size))} tokens · web search: {'on' if chat['settings'].get('web') else 'off, /web turns it on'}"))
@@ -729,7 +895,10 @@ class Cli:
         self.program.call("attach", file=name)
 
     def open_folder(self, path):
-        path = (self.folder / Path(path.strip().strip('"')).expanduser()).resolve()
+        try:
+            path = (self.folder / Path(path.strip().strip('"')).expanduser()).resolve()
+        except RuntimeError as e:   # ~name of an unknown user
+            raise Failure(e) from None
         if not path.is_dir():
             raise Failure(f"There is no folder {path}")
         self.folder, self.chosen = path, True
@@ -740,14 +909,20 @@ class Cli:
 
     def check_folder(self):
         """The agent changes files, so it doesn't start in a place where that could do harm without asking."""
+        why, usual = self.place()
+        if not self.chosen and why:
+            print(f"You are in {why}. The agent changes files, so it is better to give it a folder of a project.")
+            self.ask_folder(usual)
+
+    def place(self):
+        """What is wrong with working in this folder, and a better one."""
         self.folder = self.folder.resolve()
         home = Path.home().resolve()
         why = ("your home folder" if self.folder == home else "a folder with everything on the disk" if self.folder in home.parents or self.folder.parent == self.folder
                else "the folder of AI Extender itself" if self.folder == ax.HERE else "")
-        if self.chosen or not why:
-            return
-        usual = self.folder / "agent-work" if self.folder in (home, ax.HERE) else home / "agent-work"
-        print(f"You are in {why}. The agent changes files, so it is better to give it a folder of a project.")
+        return why, self.folder / "agent-work" if self.folder in (home, ax.HERE) else home / "agent-work"
+
+    def ask_folder(self, usual):
         while True:
             text = input(f"Folder to work in [{usual}]: ").strip()
             try:
@@ -942,6 +1117,161 @@ class Cli:
         self.state = self.program.call("proxy_start" if on else "proxy_stop")
         print(f"Proxy for other apps: http://127.0.0.1:{self.state['port']}/v1" + dim(" (any text works as the key)")
               if on else "The proxy is off.")
+
+    def proxy_lines(self, speeds=""):
+        """What the proxy works with and what its budget has used."""
+        rows = [("Model", self.state["id"]), ("Profile", profile_name(self.state)), ("Speeds", speeds),
+                ("Caching", "on, experimental" if self.state.get("proxy_cache") else "off")]
+        return [dim(f"{name:19}") + text for name, text in rows if text] + usage_lines(self.used(self.state))
+
+    def start_app(self, key):
+        """Asks for a folder and opens the app there in a new window."""
+        name, command, install = APPS[key]
+        print(paint("1", f"Open {name} in a new window") + dim("  Ctrl+C goes back") + "\n")
+        path = command and shutil.which(command)
+        if command and not path:
+            raise Failure(f"{name} isn't installed yet. To install it, run this in another terminal (it needs Node.js):\n\n{install}")
+        model = next((m for m in self.program.call("models")["data"] if m["id"] == self.state["id"]), None)
+        if not model:
+            raise Failure(f"There is no model {self.state['id']} at OpenRouter any more, choose another one.")
+        if not can_work(model):
+            print(paint("31", f"{model['id']} can't use tools, so {name} won't be able to read or change files with it.") + "\n")
+        saved = self.program.call("load")["ui"].get("cli") or {}
+        why, usual = self.place()
+        last = saved.get("folder")
+        self.ask_folder(self.folder if self.chosen or not why else Path(last) if last and Path(last).is_dir() else usual)
+        self.program.call("put", kind="ui", item={**saved, "id": "cli", "folder": str(self.folder)})
+        if command:
+            args, env = app_command(command, model, self.state["port"])
+            new_window([os.path.abspath(path), *args], self.folder, env)
+        else:
+            new_window([sys.executable, str(Path(__file__).resolve()), "--agent", "."], self.folder, {})
+
+    def change(self, key):
+        """Chooses another model or budget for the proxy, which works with them from the next request on."""
+        print(paint("1", f"Change the {CHANGES[key].lower()}") + dim("  Ctrl+C goes back") + "\n")
+        other = Cli(self.program)   # with lists of its own: this one may be loading them for the screen
+        if CHANGES[key] == "Model":
+            before = other.state["id"]
+            other.choose_model(agent=False)
+            now, old = other.model(), next((m for m in other.models if m["id"] == before), {})
+            size, was = ax.context_length(now), ax.context_length(old)
+            if old and size < was:   # the apps were told the size when they started
+                print(f"{now['id']} holds {tokens(size)} tokens, {before} held {tokens(was)}.\n"
+                      "Restart the apps that are open now, so that they shorten long conversations in time.\n")
+                input(dim("Press Enter to go back."))
+        elif chosen := other.ask_profile():
+            other.profile_id(other.state, added=True)   # the one before stays in the list too
+            other.set_profile(chosen["budget"], chosen["hours"])
+
+    def press(self, key):
+        """What a key on the proxy's screen does. The proxy goes on meanwhile."""
+        switch = CHANGES.get(key) == "Caching"   # needs no questions, so the screen stays
+        if not switch:
+            print("\x1b[H\x1b[J\x1b[?25h", end="")
+        try:
+            if switch:
+                self.config(proxy_cache=not self.state.get("proxy_cache"))
+            else:
+                self.start_app(key) if key in APPS else self.change(key)
+        except (Failure, OSError, ValueError) as e:
+            with contextlib.suppress(EOFError, KeyboardInterrupt):
+                input(f"{e}\n\n" + dim("Press Enter to go back."))
+        except (EOFError, KeyboardInterrupt):
+            pass
+        finally:
+            print("\x1b[?25l", end="")
+
+    def proxy_screen(self, speeds, notes, width, height, keys=False):
+        """The whole picture, exactly as large as the terminal allows."""
+        s = self.state
+        events = re.split(r"\n(?=\d\d:\d\d:\d\d  )", s["log"])[-EVENTS:]   # an error may take several lines
+        top = [paint("1", "AI Extender") + dim("  proxy for other apps"), "",
+               dim(f"{'Address':19}") + f"http://127.0.0.1:{s['port']}/v1" + dim(" (any text works as the key)"),
+               *self.proxy_lines(speeds),
+               dim(f"{'Now':19}") + s["state"] + (f", {s['queue']} more waiting" if s["queue"] else ""),
+               *[dim(f"{'Press to open':19}") + "  ".join(f"{paint('1', k)} {a[0]}" for k, a in APPS.items())] * keys,
+               *[dim(f"{'Press to change':19}") + "  ".join(f"{paint('1', k)} {name}" for k, name in CHANGES.items())] * keys, "",
+               paint("1", "Last events")]
+        end = ["", *map(dim, notes)]
+        if len(top) + EVENTS + len(end) > height:   # a low window: the events matter more than the empty lines
+            top, end = [x for x in top if x], [x for x in end if x]
+        top = top[:max(0, height - len(end) - min(LEAST, len(events)))] if height < len(top) + len(end) + LEAST else top
+        room = max(1, height - len(top) - len(end))
+        lines = [*top, *(clean(e).replace("\n", " ").replace("\t", " ") for e in events[-room:]), *end]
+        return [cut(x, width - 1) for x in lines[:height]]
+
+    def watch_proxy(self, notes, over, close):
+        """Shows the proxy on one still screen, until over() says that it's enough. close() ends the work of the program."""
+        keys = sys.stdin.isatty()
+        shown = known = None
+        speeds, killed, asking = "…", [], False
+
+        def find_speeds(asked):   # asks for the providers' prices, which may take a while
+            nonlocal speeds
+            try:
+                self.models = []
+                found = self.speeds()
+            except Failure:
+                found = "" if speeds == "…" else speeds   # it will be tried again with the next prices
+            if asked is known:   # the model may have changed meanwhile
+                speeds = found
+
+        def kill(*_):
+            killed.append(True)
+            if asking:   # doesn't wait for the answer
+                raise KeyboardInterrupt
+
+        def leave():
+            """The program may be closed from its window while a question waits here for an answer."""
+            while asking and not over():
+                time.sleep(0.5)
+            if asking and os.name == "nt":   # nothing can interrupt input() there
+                close()
+                print("\x1b[?25h\x1b[?1049l", end="", flush=True)
+                os._exit(0)
+            elif asking:
+                os.kill(os.getpid(), signal.SIGINT)
+
+        def watch():
+            """Draws the screen until it's over or one of its keys is pressed. Returns the key."""
+            nonlocal shown, known, speeds
+            with Keys() if keys else contextlib.nullcontext() as pressed:   # what is typed must not appear on the screen
+                while not over() and not killed:
+                    with contextlib.suppress(Lost):              # it is closing
+                        self.state = s = self.program.call("state")
+                        now = [s[k] for k in ("id", "budget", "hours", "auto", "read", "write", "prices")] + [time.monotonic() // 600]
+                        if now != known:
+                            if known and now[:4] != known[:4]:
+                                speeds = "…"
+                            known = now
+                            threading.Thread(target=find_speeds, args=(now,), daemon=True).start()
+                    size = shutil.get_terminal_size()
+                    picture = size, self.proxy_screen(speeds, notes, *size, keys)
+                    if picture != shown:   # an unchanged screen stays, so that text on it can be selected
+                        shown = picture
+                        print("\x1b[H" + "\n".join(x + "\x1b[K" for x in picture[1]) + "\x1b[J", end="", flush=True)
+                    if not keys:
+                        time.sleep(0.5)
+                    elif pressed.ready(0.5) and (key := pressed.read()) in (*APPS, *CHANGES):
+                        return key
+
+        if os.name != "nt":
+            signal.signal(signal.SIGTSTP, signal.SIG_IGN)   # Ctrl+Z would leave the shell on this screen
+            signal.signal(signal.SIGTERM, kill)
+        try:
+            with own_screen():
+                while key := watch():
+                    asking, shown = True, None
+                    threading.Thread(target=leave, daemon=True).start()
+                    self.press(key)
+                    asking = False
+        finally:
+            if keys:
+                Keys.forget()
+        if killed:   # ends as it would without the screen
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
 
     def proxy_caching(self, on):
         self.config(proxy_cache=on)
@@ -1181,6 +1511,22 @@ def main():
     ready = sys.stdin.isatty() and not once   # someone can answer questions
 
     app = cli = None
+    only_proxy, live, writing = args.proxy, on_screen(), threading.Lock()
+
+    def journal(line):
+        """Every event of the proxy goes to the file, and to the output if there is no still screen."""
+        line = clean(line)
+        with writing:
+            with contextlib.suppress(OSError), open(ax.LOG_FILE, "a", encoding="utf-8", errors="replace") as f:
+                f.write(time.strftime("%Y-%m-%d ") + line + "\n")
+            if not live:
+                print(line, flush=True)
+
+    def listen():
+        if app:
+            for line in list(app.lines):   # from before
+                journal(line)
+            app.heard = journal
 
     def connect():
         """The address of the program that is already open. If there is none, this process becomes it."""
@@ -1190,9 +1536,8 @@ def main():
             if not url:
                 app = ax.App(window=False)
                 app.once = bool(once)
-                if args.proxy:
-                    keep = app.engine.log
-                    app.engine.log = lambda text: (keep(text), print(time.strftime("%H:%M:%S  ") + str(text), flush=True))
+                if only_proxy:
+                    listen()
                 url = app.open()
         return url
 
@@ -1227,8 +1572,6 @@ def main():
         if ready:
             print(paint("1", "AI Extender") + dim("" if app else "  connected to the program that is already open"))
             cli.setup()
-            if args.proxy:
-                print(f"Model: {cli.state['id']}")
         elif not cli.state["has_key"] or not cli.state["id"]:
             raise Failure("Choose a model and enter a key first: run ai-extender-cli.py in a terminal without arguments.")
 
@@ -1243,15 +1586,33 @@ def main():
         if not app:
             threading.Thread(target=cli.program.stay, daemon=True).start()
         if args.proxy or cli.wanted is False and not args.agent:
+            if not only_proxy:
+                only_proxy = True
+                listen()
             cli.proxy(True)
-            if not args.proxy:
-                print(dim("The agent is off. To start it: python ai-extender-cli.py --agent"))
+            notes = [] if args.proxy else ["The agent is off. To start it: python ai-extender-cli.py --agent"]
+            foot = [] if sys.stdin.isatty() else notes   # the screen has a key for it
+            over = lambda: app and app.quit.is_set()   # app appears later if this one has to take over
+            screen = lambda: cli.watch_proxy(
+                [*foot, f"All events: {ax.LOG_FILE.name}, next to the program", "Press Ctrl+C to stop."], over, lambda: app.close())
+            if live and app:
+                screen()
+                return 0
+            with contextlib.suppress(Failure):   # without the internet the rest still works
+                speeds = ""
+                speeds = cli.speeds()
+            print("\n".join([*cli.proxy_lines(speeds), *map(dim, notes)]))
             if not app and not cli.state["once"]:
                 print("It works in the program that is already open.")
                 return 0
+            if not app:
+                print("It works in another terminal, which is doing one task. This one takes over after it.")
             print("Press Ctrl+C to stop.", flush=True)
-            while not (app and app.quit.is_set()):   # app appears later if this one has to take over
+            while not over():
                 time.sleep(0.5)
+                if live and app and app.engine.server:   # it has taken over
+                    screen()
+                    break
             return 0
         if not args.no_proxy and not cli.state["running"]:
             try:

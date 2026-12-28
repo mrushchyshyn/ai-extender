@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.3
+
+- `ai-extender-cli.py --proxy` shows one still screen instead of a growing list: the model, the profile with its bars and tokens, what the proxy is doing now and its last 10 events. All the events are kept in `ai_extender_proxy.log`
+- On this screen the keys `1` to `4` open Claude Code, Codex, OpenCode or the AI Extender agent in a new window: choose a folder, and the rest is already set up
+- The keys `5` and `6` there change the model and the profile of the proxy, or add a new profile, and `7` turns caching for other apps on or off. The apps go on with the changes from the next request
+- Fixed: a budget of 0, which means no limit, kept the slow speeds of the budget before it when chosen in the terminal
+- A profile added in the terminal stays in the list even before it is used
+- In **Use it in** the first button is now called **AI Extender chat/agent**, and OpenCode has its logo
+
 ## 1.3.2
 
 - Experimental, off by default: caching for other apps. Claude Code, Codex and OpenCode reread their conversations faster, because providers charge less for what they have just read. Turn it on in the settings, with `/proxy caching on` in the terminal, or with `--proxy-caching on`

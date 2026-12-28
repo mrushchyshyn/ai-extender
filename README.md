@@ -87,7 +87,16 @@ With `-p` the agent only reads files. `--yes` lets it change them and run comman
 The first start goes through all the settings: key, budget, hours, port and model, then asks whether you want to try the agent
 or only need the proxy. The model is chosen from the full list with speeds; type a part of the name to search.
 
-Every answer ends with three bars: spent this month, worked today and worked this month. The tokens used so far are below them.
+With `--proxy` the terminal shows one still screen: the model, the profile with its bars, what the proxy is doing now and its last 10 events.
+Press `1`, `2`, `3` or `4` on this screen to open Claude Code, Codex, OpenCode or the AI Extender agent in a new window, already set up for the proxy.
+Press `5` to choose another model, `6` to choose or add a profile and `7` to turn [caching](#faster-steps-in-long-tasks) on or off. The proxy works with them from the next request on.
+The apps don't need a restart, unless the new model holds fewer tokens: they learn its context size when they start.
+The same from another terminal: `python ai-extender-cli.py --proxy --model qwen/qwen3.7-flash --budget 20 --hours 8`, with any of the three options.
+All the events are kept in `ai_extender_proxy.log` next to the program. The proxy doesn't write prompts and answers there, but an error from a provider
+may quote a part of a prompt. The file can be deleted at any time.
+If the output goes to a file or another program, or `NO_COLOR` is set, the events are printed line by line.
+
+Every answer of the agent ends with three bars: spent this month, worked today and worked this month. The tokens used so far are below them.
 
 | Command | |
 | --- | --- |
@@ -112,13 +121,16 @@ Each app gets a settings file of its own, so its usual settings and sign-in stay
 | Codex | `~/.codex/ai-extender.config.toml` | `codex --profile ai-extender` |
 | OpenCode | `~/.ai-extender/opencode.json` | `opencode` with `OPENCODE_CONFIG` set to that file |
 
+In the terminal it takes one key: start `python ai-extender-cli.py --proxy`, press the number of the app and choose a folder.
+The settings are then written by themselves; Codex gets them in its command, without a file.
+
 Choose a model that can use tools. These apps send 10,000 to 22,000 tokens with the very first message and
 repeat them at every step, so on a small budget each step takes a while.
 Claude Code is made for Claude models; other models may work worse in it.
 
 ### Faster steps in long tasks
 
-An experimental setting, off at first: **Enable caching for other apps** in the program's settings, `/proxy caching on` in the terminal,
+An experimental setting, off at first: **Enable caching for other apps** in the program's settings, key `7` on the screen of `--proxy`, `/proxy caching on` in the terminal,
 or `python ai-extender-cli.py --proxy --proxy-caching on`. It works as [the agent's caching](#experimental-settings): the reading speed follows
 the lower price that providers charge for the part of a prompt they have just read. The app needs no changes, and nothing is added to what the model reads.
 Without this setting a cache still saves money, but the steps don't get faster.

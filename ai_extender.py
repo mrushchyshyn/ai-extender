@@ -63,13 +63,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 FROZEN = getattr(sys, "frozen", False)   # the compiled program: its data is kept next to the .exe
 HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG_FILE = HERE / "ai_extender_config.json"
 USAGE_FILE = HERE / "ai_extender_usage.json"
 CHATS_FILE = HERE / "ai_extender_chats.json"
 SESSION_FILE = HERE / "ai_extender_session.json"   # the address of the running copy
+LOG_FILE = HERE / "ai_extender_proxy.log"           # what the proxy did, written by the terminal
 ATTACH_FILE = HERE / "ai_extender_attach.json"     # a folder named by the user in the terminal
 COPIES_DIR = HERE / "ai_extender_copies"           # what the agent's changes have replaced
 HTML_FILE = Path(getattr(sys, "_MEIPASS", HERE)) / "index.html"   # packed inside the compiled program
@@ -3030,6 +3031,7 @@ class App:
     def __init__(self, window=True):
         self.window = window
         self.lines = collections.deque(maxlen=300)
+        self.heard = None     # of a terminal: gets every new line of the log
         self.quit, self.last_seen = threading.Event(), time.monotonic()
         self.token = secrets.token_urlsafe(32)
         self.terminal, self.lock = Terminal(), threading.RLock()
@@ -3064,7 +3066,10 @@ class App:
             self.log(f"Couldn't read the saved chats, they were moved to {backup.name}: {e}")
 
     def log(self, text):
-        self.lines.append(time.strftime("%H:%M:%S  ") + text)
+        line = time.strftime("%H:%M:%S  ") + text
+        self.lines.append(line)
+        if self.heard:
+            self.heard(line)
 
     def run(self):
         with only_one():
@@ -3253,6 +3258,8 @@ class App:
                 run.chat.update({k: item[k] for k in ("model", "settings", "mode") if k in item})
             return {}
         with self.lock:
+            if kind == "profile" and self.saved[kind].get(item["id"], {}).get("added"):   # an open window may not know it yet
+                item = {**item, "added": True}
             self.saved[kind][item["id"]] = item
             write_json(CHATS_FILE, self.saved)
         return {}
