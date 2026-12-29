@@ -12,7 +12,7 @@
 
 <table>
 <tr>
-<td width="50%"><img src="docs/models.png" alt="The model list with the speeds a budget allows"></td>
+<td width="50%"><img src="docs/program.png" alt="The program with the Start proxy button and the speeds a budget allows"></td>
 <td width="50%"><img src="docs/proxy.png" alt="The proxy for other apps in the terminal"></td>
 </tr>
 </table>
