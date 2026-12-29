@@ -10,7 +10,12 @@
 
 </div>
 
-![The model list with the speeds a budget allows](docs/models.png)
+<table>
+<tr>
+<td width="50%"><img src="docs/models.png" alt="The model list with the speeds a budget allows"></td>
+<td width="50%"><img src="docs/proxy.png" alt="The proxy for other apps in the terminal"></td>
+</tr>
+</table>
 
 Give an AI agent $10 and it may burn through it overnight, then stop halfway through the job.
 AI Extender turns a monthly budget into a **speed**. The model reads and answers just slowly enough
