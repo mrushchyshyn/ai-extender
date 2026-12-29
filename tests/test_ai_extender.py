@@ -5,6 +5,7 @@ import http.client
 import importlib.util
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -409,10 +410,14 @@ class Program(Base):
             path = Path(args[1])
             own = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual((own["env"]["ANTHROPIC_BASE_URL"], own["env"]["ANTHROPIC_MODEL"]), ("http://127.0.0.1:8787", "a/b-1:free"))
+            self.assertEqual(own["permissions"], {"defaultMode": "default"})   # not auto mode: its checks don't fit a small budget
             path.write_text(json.dumps({"theme": "dark", "env": {"MINE": "1", "ANTHROPIC_MODEL": "old"}}), encoding="utf-8")
             cli.app_command("claude", model, 8787)   # what the user has added stays
             new = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual((new["theme"], new["env"]), ("dark", {"MINE": "1", **own["env"]}))
+            self.assertEqual((new["theme"], new["env"], new["permissions"]), ("dark", {"MINE": "1", **own["env"]}, own["permissions"]))
+            path.write_text(json.dumps({"permissions": {"defaultMode": "acceptEdits", "allow": ["Read"]}}), encoding="utf-8")
+            cli.app_command("claude", model, 8787)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["permissions"], {"defaultMode": "acceptEdits", "allow": ["Read"]})
             _, env = cli.app_command("opencode", model, 8787)
             self.assertIn("a/b-1:free", json.loads(Path(env["OPENCODE_CONFIG"]).read_text(encoding="utf-8"))["provider"]["ai-extender"]["models"])
             path.write_text("{broken", encoding="utf-8")
@@ -427,6 +432,14 @@ class Program(Base):
             self.assertEqual([x.name for x in self.dir.iterdir() if x.is_dir()], [".ai-extender"])
             with self.assertRaises(cli.Failure):
                 cli.app_command("claude", {**model, "id": 'a/b" & calc'}, 8787)
+
+    @unittest.skipUnless(os.name == "nt", "elsewhere the shell of the window sets PWD itself")
+    def test_new_window_in_the_chosen_folder(self):
+        with mock.patch.dict(os.environ, {"PWD": "C:\\old"}), mock.patch.object(cli.subprocess, "Popen") as start:   # as in Git Bash
+            cli.new_window(["app"], self.dir, {"MINE": "1"})
+        self.assertEqual(start.call_args.kwargs["cwd"], self.dir)
+        self.assertEqual(start.call_args.kwargs["env"]["MINE"], "1")
+        self.assertNotIn("PWD", start.call_args.kwargs["env"])
 
     def test_unknown_home_folder(self):
         chat = self.terminal()

@@ -129,6 +129,10 @@ Each app gets a settings file of its own, so its usual settings and sign-in stay
 In the terminal it takes one key: start `python ai-extender-cli.py --proxy`, press the number of the app and choose a folder.
 The settings are then written by themselves; Codex gets them in its command, without a file.
 
+Claude Code opened this way asks you before it changes files or runs commands. Its auto mode doesn't fit a small budget: before a command
+it sends the model an extra request with the whole conversation, and when the answer is slow, the command isn't run.
+Press Shift+Tab in Claude Code to let it change files without asking, or set another `defaultMode` in `~/.ai-extender/claude.json`; your choice there stays.
+
 Choose a model that can use tools. These apps send 10,000 to 22,000 tokens with the very first message and
 repeat them at every step, so on a small budget each step takes a while.
 Claude Code is made for Claude models; other models may work worse in it.

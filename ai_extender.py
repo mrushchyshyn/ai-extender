@@ -63,7 +63,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 FROZEN = getattr(sys, "frozen", False)   # the compiled program: its data is kept next to the .exe
 HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG_FILE = HERE / "ai_extender_config.json"

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.4
+
+- The key `1` on the screen of `--proxy` opens Claude Code in its manual mode, where it asks you before it changes files or runs commands. In its auto mode, now the usual one, it sends an extra request to the model before a command and gives up when the answer is slow, so on a small budget commands were not run
+- Fixed: when the CLI was started from Git Bash on Windows, OpenCode opened with the key `3` worked in the folder of Git Bash instead of the chosen one
+
 ## 1.3.3
 
 - `ai-extender-cli.py --proxy` shows one still screen instead of a growing list: the model, the profile with its bars and tokens, what the proxy is doing now and its last 10 events. All the events are kept in `ai_extender_proxy.log`

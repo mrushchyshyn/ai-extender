@@ -495,7 +495,7 @@ def app_command(command, model, port):
     if not re.fullmatch(r"[\w.:~/-]+", model["id"], re.A):   # it goes into files and commands
         raise Failure(f"The model {model['id']} has an unusual name, choose another one.")
     size, url = max(8000, ax.context_length(model)), f"http://127.0.0.1:{port}"
-    home = Path.home() / ".ai-extender"
+    home, usual = Path.home() / ".ai-extender", {}   # usual: only for the first time, the user may change it in the file
     if command == "codex":
         provider = {"name": "AI Extender", "base_url": url + "/v1", "wire_api": "responses", "stream_idle_timeout_ms": 3600000}
         ours = {"model": model["id"], "model_provider": "ai-extender", "model_context_window": size, "web_search": "disabled",
@@ -506,6 +506,9 @@ def app_command(command, model, port):
         ours = {"env": {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "ai-extender", "ANTHROPIC_API_KEY": "",
                         "ANTHROPIC_MODEL": model["id"], "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(size),
                         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1", "API_TIMEOUT_MS": "86400000"}}
+        # Claude Code starts in auto mode by itself. There it asks the model about every command, with the whole conversation, and
+        # doesn't wait long enough for the speeds of a small budget: the command isn't run, but the request is paid for.
+        usual = {"permissions": {"defaultMode": "default"}}   # it asks the user
     else:
         path, args, env = home / "opencode.json", [], {"OPENCODE_CONFIG": str(home / "opencode.json")}
         ours = {"$schema": "https://opencode.ai/config.json", "model": "ai-extender/" + model["id"], "small_model": "ai-extender/" + model["id"],
@@ -521,7 +524,7 @@ def app_command(command, model, port):
             raise ValueError("it isn't a list of settings")
     except ValueError as e:
         raise Failure(f"Couldn't read {path}: {e}. Correct or delete this file and try again.") from None
-    ax.write_json(path, merged(old, ours))
+    ax.write_json(path, merged(merged(usual, old), ours))
     return args, env
 
 
@@ -531,7 +534,9 @@ def new_window(args, folder, env):
         line = " ".join(f'"{a}"' for a in args)
         if str(folder).startswith("\\\\"):   # cmd can work in a network folder only through a drive letter, which pushd gives it
             line, folder = f'pushd "{folder}" && {line}', None
-        subprocess.Popen(f'"{os.environ.get("COMSPEC", "cmd.exe")}" /k "{line}"', cwd=folder, env={**os.environ, **env},
+        env = {**os.environ, **env}
+        env.pop("PWD", None)   # Git Bash leaves its own folder there, and OpenCode would work in that one
+        subprocess.Popen(f'"{os.environ.get("COMSPEC", "cmd.exe")}" /k "{line}"', cwd=folder, env=env,
                          creationflags=subprocess.CREATE_NEW_CONSOLE)
         return
     line = f"cd {shlex.quote(str(folder))} && " + " ".join(
